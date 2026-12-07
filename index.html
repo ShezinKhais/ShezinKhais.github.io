@@ -7049,7 +7049,18 @@ const RC_CAMH = 2.00;        // camera height, metres
    of the view, so you cannot see the gap you are aiming for. High enough, too,
    to see over the roof of whatever is in front. */
 const RC_CAMB = 8.5;          // metres from the camera to your back bumper: close enough that the car has a shape
-const RC_YAW_SHOW = 0.5;      // how much of the car's heading is drawn (see rcDraw)
+/* How the car is seen to point. Half the heading it drives was drawn, and the
+   camera swung round after it, so on a lane change the body stayed square to
+   the screen and slid across the road like a crab: it did not look like it
+   turned at all. Now nearly all of the heading is drawn, the nose leads into
+   the turn with the steering (the yaw a real car takes before it has moved
+   sideways), and the camera follows only part of it, so the body is seen
+   angled for as long as it is turning. */
+const RC_YAW_SHOW = 0.9, RC_CAM_YAW = 0.35;
+function rcHeadShown() {
+  const lead = rcClamp(RC.steer || 0, -1, 1) * 0.07 * rcClamp(RC.v / 20, 0, 1);
+  return rcClamp(RC.yaw * RC_YAW_SHOW + (RC.state === 'run' ? lead : 0), -0.45, 0.45);
+}
 const RC_WHEELBASE = 2.8;
 
 const rcHash = n => {
@@ -7807,6 +7818,9 @@ function rcDrive(dt) {
   RC.yaw += (v / RC_WHEELBASE * delta - RC.v * rcCurve(RC.z)) * dt;
   // cornering load in g, eased, for the body to lean on
   RC.lat = (RC.lat || 0) + (RC.v * v / RC_WHEELBASE * delta / 9.81 - (RC.lat || 0)) * Math.min(1, dt * 5);
+  // how near the tyres are to letting go, sideways and under the brakes, for the squeal
+  RC.slip = Math.abs(RC.lat) / Math.max(0.1, car.mu * load / car.mass / RC_G);
+  RC.brk = braking && RC.v > 6 ? braking : 0;
   /* It settles if you let go. That settling used to run while you were
      steering too, which capped how fast the car could move across the road at
      about four metres a second whatever the grip, and aero, which raised the
@@ -8198,7 +8212,7 @@ function rcStep(dt) {
      catch up in about a sixth of a second, which is quicker than the car
      turns, so the car always pointed straight up the screen and slid across
      the road like a crab. Now it takes about half a second. */
-  RC.camYaw += (RC.yaw * RC_YAW_SHOW - RC.camYaw) * Math.min(1, dt * 2.2);
+  RC.camYaw += (RC.yaw * RC_CAM_YAW - RC.camYaw) * Math.min(1, dt * 2.2);
   rcAudioUpdate();
 }
 
@@ -8678,6 +8692,23 @@ function rcAudioInit() {
   const ng = ac.createGain(); ng.gain.value = 0;
   noise.connect(nf); nf.connect(ng); ng.connect(master); noise.start();
 
+  /* Tyres. Rubber at the edge of its grip does not hiss, it sings: a
+     wavering note around a kilohertz, with a rasp of noise under it. Silent
+     until a corner is taken at more than about three quarters of what the
+     tyres will hold, or the brakes are leant on at speed, which is where a
+     driver starts to hear them; it rises to a howl at the limit. */
+  const sqo = ac.createOscillator(); sqo.type = 'triangle'; sqo.frequency.value = 1050;
+  const sqw1 = ac.createOscillator(); sqw1.frequency.value = 5.3;
+  const sqw2 = ac.createOscillator(); sqw2.frequency.value = 8.9;
+  const sqd1 = ac.createGain(); sqd1.gain.value = 38; const sqd2 = ac.createGain(); sqd2.gain.value = 21;
+  sqw1.connect(sqd1); sqd1.connect(sqo.frequency); sqw2.connect(sqd2); sqd2.connect(sqo.frequency);
+  const sqn = ac.createBufferSource(); sqn.buffer = noise.buffer; sqn.loop = true; sqn.playbackRate.value = 1.13;
+  const sqf = ac.createBiquadFilter(); sqf.type = 'bandpass'; sqf.frequency.value = 1150; sqf.Q.value = 6;
+  const sqt = ac.createGain(); sqt.gain.value = 0.55;
+  const sqg = ac.createGain(); sqg.gain.value = 0;
+  sqo.connect(sqt); sqt.connect(sqg); sqn.connect(sqf); sqf.connect(sqg); sqg.connect(master);
+  for (const o of [sqo, sqw1, sqw2, sqn]) o.start();
+
   /* The siren: two notes, a saw through a filter so it carries, at whatever
      level the distance says. It runs the whole time and is silent unless
      there is somebody behind you. */
@@ -8701,7 +8732,7 @@ function rcAudioInit() {
   const rg = ac.createGain(); rg.gain.value = 0;
   rot.connect(rf); rf.connect(chop); chop.connect(rg); rg.connect(master); rot.start();
 
-  rcSnd = { ac, master, comp, tone, lp, o1, o2, o3, ng, nf, tv, eg2, sir, sg, rg, lfo, buf: noise.buffer, lastPop: 0,
+  rcSnd = { ac, master, comp, tone, lp, o1, o2, o3, ng, nf, tv, eg2, sir, sg, rg, lfo, sqo, sqf, sqg, buf: noise.buffer, lastPop: 0,
     eng: null, engId: null, spin: 0, at: ac.currentTime };
 
   /* The real engine loads a moment later, from a module made out of the
@@ -8797,6 +8828,17 @@ function rcAudioUpdate() {
   // induction with the throttle open, wind with speed
   s.nf.frequency.setTargetAtTime(400 + f * 1.6, t, 0.06);
   s.ng.gain.setTargetAtTime((s.eng ? 0.5 : 1) * (0.02 + throttle * 0.05) + Math.min(0.05, RC.v / 2400), t, 0.08);
+  // the tyres: past three quarters of their grip in a corner, or braking hard at speed
+  {
+    const side = rcSmooth(rcClamp(((RC.slip || 0) - 0.75) / 0.25, 0, 1));
+    const stop = (RC.brk || 0) * rcClamp((RC.v - 8) / 25, 0, 1) * 0.45;
+    const sq = Math.max(side, stop) * rcClamp(RC.v / 12, 0, 1);
+    s.sqg.gain.setTargetAtTime(sq * 0.07, t, sq > 0.01 ? 0.05 : 0.12);
+    // the note climbs a little as it is pushed harder, and with the speed it is scrubbed at
+    const fq = 900 + 260 * sq + Math.min(200, RC.v * 3);
+    s.sqo.frequency.setTargetAtTime(fq, t, 0.08);
+    s.sqf.frequency.setTargetAtTime(fq * 1.1, t, 0.08);
+  }
 
   /* The turbo. It was a whistle whose pitch followed the revs and whose
      volume barely moved, so it sat there all the time. Boost is a state now:
@@ -10191,10 +10233,10 @@ function rcDraw() {
      scale for a yaw angle, so the true figure on a hard lane change, ten
      degrees and more, read as the car spinning; half of it reads as a car
      turning in. Where the car goes is untouched. */
-  const hH = RC.yaw * RC_YAW_SHOW, cH = Math.cos(hH), sH = Math.sin(hH);
+  const hH = rcHeadShown(), cH = Math.cos(hH), sH = Math.sin(hH);
   /* The body leans out of a corner on its springs, about two degrees at a g,
      while the wheels stay on the road: the lean fades in from the sills up. */
-  const rl = rcClamp((RC.lat || 0) * 0.04, -0.06, 0.06);
+  const rl = rcClamp((RC.lat || 0) * 0.05, -0.08, 0.08);
   const V3 = { steer: rcClamp(RC.steer, -1, 1) * 0.32, pt: (x, y, z) => {
     if (rl && y > 0.12) { const f = Math.min(1, (y - 0.12) / 0.4) * rl; x -= y * f; y += x * f; }
     const X = RC.x + x * cH + z * sH, Zd = RC_CAMB + z * cH - x * sH;
@@ -11734,9 +11776,12 @@ function rc3Build(m) {
     const d = deck(u), [a, b] = m.cab;
     if (u <= a || u >= b) return d;
     if (m.open) {
-      // a convertible, roof down: just the windscreen, as a ridge at the front of the cabin
-      const ws = b - m.fs;
-      return u > ws ? d + (m.roof - d) * (1 - rcSS(ws, b, u)) : d - 0.06 * rcSS(a, a + 0.03, u) * (1 - rcSS(ws - 0.03, ws, u));
+      /* A convertible, roof down: the tub, sunk a little below the doors. The
+         windscreen used to be a ridge raised out of the body here, and the
+         back of that ridge was lofted from the low tub up to the screen's top
+         corners: from behind, two white fins stood up either side of the
+         seats. The screen is now a pane of its own in a frame (rcCar3). */
+      return d - 0.06 * rcSS(a, a + 0.03, u) * (1 - rcSS(b - 0.03, b, u));
     }
     /* An ease-out at both ends, not a smoothstep: the smoothstep met itself in
        a ridge over a short cabin, the roof never flattened, and the steep
@@ -11757,14 +11802,20 @@ function rc3Build(m) {
     const w = hw(u), b = belt(u), d = Math.max(deck(u), b), r0 = roof(u), r = m.open ? r0 : Math.max(r0, d);
     const k = rcClamp((r - d) / 0.16, 0, 1);
     const crown = m.crown * w;
-    const rw = Math.min(w * 0.9, m.roofW) * (0.86 + 0.14 * k);
-    const cut = m.open && u > m.cab[0] && u < m.cab[1] - m.fs;
+    const cut = m.open && u > m.cab[0] && u < m.cab[1];
     /* box is each car's own character from 0 to 1: at 1 the sides are flat
        and upright, the shoulder is a hard line and the roof is a slab (a Land
        Cruiser); at 0 everything is tucked, rolled and crowned (a 911). */
     const bx = m.box || 0, hh = m.hipH || 0.45;
     const foot = w * (0.955 - m.crease) - (m.tumble || 0.06) * k;
     const cr = crown * (1 - 0.75 * bx), top = cut ? r : Math.max(r, d + cr);
+    /* On a box (a Land Cruiser, a van) the glass sides stand straight up from
+       where the hatch starts. Widening them with the height of the cabin, as
+       a coupe's rear deck does, drew the tailgate glass narrow at the bottom
+       and wide at the top with white wedges under its corners: a roof that
+       overhung the car. */
+    const kx = rcLerp(k, 1, rcSS(0.8, 1, bx));
+    const rw = Math.min(w * 0.9, m.roofW) * (0.86 + 0.14 * kx);
     st.push({ u, z: u * L, k, cut, pts: [
       [w * rcLerp(0.90, 0.99, bx), m.gc],
       [w * rcLerp(0.975, 1, bx), m.gc + (b - m.gc) * hh * 0.45],
@@ -11772,8 +11823,8 @@ function rc3Build(m) {
       [w * rcLerp(1 - m.crease * 0.45, 1 - m.crease * 0.05, bx), m.gc + (b - m.gc) * (hh + (1 - hh) * 0.62)],
       [w * (1 - m.crease), b],
       [foot, d + 0.01],
-      cut ? [w * 0.80, r + 0.01] : [rcLerp(w * 0.78, rcLerp(foot, rw, rcLerp(0.62, 0.85, bx)), k), rcLerp(d + cr * 0.42, rcLerp(d, r, rcLerp(0.72, 0.92, bx)), k)],
-      cut ? [w * 0.66, r] : [rcLerp(w * 0.56, rw * rcLerp(1, 1.06, bx), k), rcLerp(d + cr * 0.82, r - rcLerp(0.03, 0.008, bx), k)],
+      cut ? [w * 0.80, r + 0.01] : [rcLerp(w * 0.78, rcLerp(foot, rw, rcLerp(0.62, 0.85, bx)), kx), rcLerp(d + cr * 0.42, rcLerp(d, r, rcLerp(0.72, 0.92, bx)), k)],
+      cut ? [w * 0.66, r] : [rcLerp(w * 0.56, rw * rcLerp(1, 1.06, bx), kx), rcLerp(d + cr * 0.82, r - rcLerp(0.03, 0.008, bx), k)],
       [0, top]
     ] });
   }
@@ -11968,6 +12019,25 @@ function rcCar3(c, car, V, P, braking, flame) {
     for (let j = s.pts.length - 2; j >= 0; j--) out.push([-s.pts[j][0], s.pts[j][1], z]);
     return out;
   };
+  if (m.open) {
+    /* The windscreen of a car with its roof down: a pane raked back from the
+       scuttle in a body coloured frame, pillars and a header rail. Added both
+       ways round so it shows from in front and through the open cabin. */
+    const zb = m.len * m.cab[1], zt = m.len * (m.cab[1] - m.fs);
+    const yb = m.deckAt(zb) - 0.01, yt = m.roof;
+    const xb = m.hwAt(m.cab[1]) * 0.86, xt = Math.min(m.roofW || 9, m.hwAt(m.cab[1] - m.fs) * 0.80);
+    const pane = (x0b, x0t, f0, f1) => {           // a strip of the screen, f from the bottom edge to the top
+      const P = (sx, xb_, xt_, f) => [sx * rcLerp(xb_, xt_, f), rcLerp(yb, yt, f), rcLerp(zb, zt, f)];
+      return [P(-1, x0b, x0t, f0), P(1, x0b, x0t, f0), P(1, x0b, x0t, f1), P(-1, x0b, x0t, f1)];
+    };
+    const both = (P3, mat) => { add(faces, P3, mat, null, [0, yb, zb + 2]); add(faces, P3, mat, null, [0, yb, zt - 2]); };
+    both(pane(xb - 0.06, xt - 0.06, 0, 0.88), 'glass');
+    both(pane(xb, xt, 0.88, 1), 'paint');           // the header rail
+    for (const sx of [-1, 1]) {                    // the pillars
+      const Q = (x, f) => [sx * x, rcLerp(yb, yt, f), rcLerp(zb, zt, f)];
+      both([Q(xb - 0.06, 0), Q(xb, 0), Q(xt, 1), Q(xt - 0.06, 1)], 'paint');
+    }
+  }
   const rear = cap(st[0], 0);
   add(faces, rear, 'body', [0, 0, -1]);
   add(faces, cap(st[st.length - 1], m.len), 'body', [0, 0, 1]);
