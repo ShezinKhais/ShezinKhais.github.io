@@ -951,8 +951,22 @@ const RC_SETTLE = (damp) => 0.9 + 0.7 * damp;
 const RC_HMAX = 0.42;        // heading ceiling, for the crawl out of a crash
 const RC_BANK = 0.5;         // how much of a bend the road and the car take up
 
+/* How much of a car's rated grip the conditions leave it, as a multiplier.
+   Everything that changes grip goes through here, so traction, braking,
+   cornering and the tyre squeal all agree about what the road is like: a wet
+   surface, tyres that are cold or overheated. It is 1 until something says
+   otherwise. The rated figure the car picker quotes is deliberately not this:
+   that is the car, and this is the car on the road it is on now. */
+const RC_GRIP = [];                     // factors, each a () => number, multiplied together
+function rcGripNow() {
+  let k = 1;
+  for (const f of RC_GRIP) k *= f();
+  return k;
+}
+
 function rcDrive(dt) {
   const car = RC.car;
+  const mu = car.mu * rcGripNow();      // the grip on offer right now
   RC.gear = rcClamp(RC.gear | 0, 0, car.gears.length - 1);
   const throttle = RC.keys.up ? 1 : (rcTouchUI && RC.state === 'run' ? 1 : 0);
   const braking = RC.keys.down ? 1 : 0;
@@ -1018,7 +1032,7 @@ function rcDrive(dt) {
   const load = car.mass * RC_G + car.aero * RC.v * RC.v;
   const cutting = RC.shiftFor > 0;
   let F = cutting ? 0 : rcWheelForce(car, RC.gear, RC.v, RC.thr);
-  F = Math.min(F, car.mu * car.drive * load);
+  F = Math.min(F, mu * car.drive * load);
   /* Slipstream. Anything ahead of you in the same line is dragging a hole in
      the air behind it, and a lorry is dragging a very big one: tuck in and the
      car runs faster than it has any right to, which is why everyone on a
@@ -1037,7 +1051,7 @@ function rcDrive(dt) {
   const width = rcWidth(RC.z);
   const off = RC.x < 0.25 || RC.x > width - 0.25;      // a wheel on the shoulder
   const roll = car.roll * (off ? 7 : 1);
-  const brakeF = braking * 0.95 * car.mu * load;
+  const brakeF = braking * 0.95 * mu * load;
   RC.v = Math.max(0, RC.v + (F - drag - roll - brakeF) / car.mass * dt);
   RC.top = Math.max(RC.top, RC.v);
 
@@ -1049,7 +1063,7 @@ function rcDrive(dt) {
   const rate = dt * 5.5 * car.agile;
   RC.steer += rcClamp(want - RC.steer, -rate, rate);
   const v = Math.max(4, RC.v);
-  const grip = car.mu * (load / car.mass);                 // lateral m/s^2 on offer
+  const grip = mu * (load / car.mass);                     // lateral m/s^2 on offer
   const dMax = Math.min(0.55, grip * RC_WHEELBASE / (v * v));
   /* What the stick asks for is a line, not a wheel angle. It used to ask for
      the most the tyres could take, with the settling the only thing holding
@@ -1076,7 +1090,7 @@ function rcDrive(dt) {
   // cornering load in g, eased, for the body to lean on
   RC.lat = (RC.lat || 0) + (RC.v * v / RC_WHEELBASE * delta / 9.81 - (RC.lat || 0)) * Math.min(1, dt * 5);
   // how near the tyres are to letting go, sideways and under the brakes, for the squeal
-  RC.slip = Math.abs(RC.lat) / Math.max(0.1, car.mu * load / car.mass / RC_G);
+  RC.slip = Math.abs(RC.lat) / Math.max(0.1, mu * load / car.mass / RC_G);
   RC.brk = braking && RC.v > 6 ? braking : 0;
   RC.x += RC.v * RC.yaw * dt;
   RC.z += RC.v * dt;
@@ -2389,7 +2403,15 @@ function rcSetSound(on) {
    the tarmac, furthest first. The palette follows the page, so a dark page is
    a night drive with the tail lights lit and a light one is the middle of
    the afternoon. */
+/* Whether a palette is the night one. It used to be asked as P === RC_NIGHT,
+   which stops having an answer once a palette can sit partway between the
+   two, so the palettes now say what they are: night is the on or off
+   question (are the lamps lit, is the paint dimmed), and dark is how far
+   towards night the light has gone, from 0 at noon to 1 at midnight, for
+   anything that should fade rather than switch. */
+const rcIsNight = P => !!(P && P.night);
 const RC_DAY = {
+  night: false, dark: 0,
   sky: ['#7fb0db', '#cfdce8'], glow: '#e4ecf2', haze: '#cfdce8',
   sand: ['#d9cfb6', '#d3c8ad'], dune: '#c7bda4',
   road: ['#5b6066', '#565b61'], edge: '#eef0f2', dash: '#eef0f2',
@@ -2397,6 +2419,7 @@ const RC_DAY = {
   verge: '#c6ba9b', joint: 'rgba(0,0,0,.10)', rail: ['#c3c8ce', '#8e949b'], post: '#6f757c', refl: '#e8eaec'
 };
 const RC_NIGHT = {
+  night: true, dark: 1,
   sky: ['#0a1020', '#3b2b4e'], glow: '#c4623a', haze: '#4a3340',
   sand: ['#141a20', '#11161c'], dune: '#182029',
   road: ['#23282f', '#1f242b'], edge: '#9aa3ad', dash: '#8b949e',
@@ -2610,7 +2633,7 @@ function rcBackdrop(c, w, horizon, night, hb) {
    under a violet sky, which is both better looking and more useful, because
    the traffic ahead is silhouetted against it. */
 function rcSky(c, w, h, horizon, P) {
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   const g = c.createLinearGradient(0, 0, 0, horizon);
   g.addColorStop(0, P.sky[0]); g.addColorStop(0.55, P.sky[1]); g.addColorStop(1, P.glow);
   c.fillStyle = g; c.fillRect(0, 0, w, horizon + 1);
@@ -2681,7 +2704,7 @@ function rcInTunnel(z) {
 function rcTunnelShell(c, pts, base, P, w, h, camZ, at) {
   const t = rcTunnelAt(camZ + RC_CAMB);
   if (!t) return null;
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   const far = Math.min(t.e, camZ + RC_DRAW * RC_SEG);
   if (far <= camZ + 1) return null;
 
@@ -2757,7 +2780,7 @@ function rcMouthPath(c, t, at) {
 /* The face: a slab of concrete with that hole in it, drawn as one path with
    the hole wound the other way. */
 function rcPortal(c, t, P, w, h, at) {
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   const g0 = at(t.s, -RC_TWALL);
   if (g0.s < 0.4) return;
   const m = rcMouthPath(c, t, at);          // leaves the hole as the current path
@@ -2797,7 +2820,7 @@ function rcPortal(c, t, P, w, h, at) {
 function rcTunnelLight(c, t, P, w, h, camZ, at, horizon) {
   if (!t) return;
   const deep = rcInTunnel(camZ + RC_CAMB);
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   if (deep > 0) {
     c.fillStyle = 'rgba(2,4,9,' + (deep * (night ? 0.34 : 0.54)).toFixed(3) + ')';
     c.fillRect(0, 0, w, h);
@@ -3071,7 +3094,7 @@ const RC_SHOULDER = 0.42;
 function rcVolume(c, prof, mw, mh, len, at, paint, P, vx) {
   const p0 = at(0);
   if (p0.s < 4) return;
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   const T = rcToneSet(paint, night);
   const hw = mw / 2;
   const st = [];
@@ -3361,8 +3384,8 @@ function rcDraw() {
     c.beginPath(); c.arc(p.x, p.y, rx * p.s, 0, 7); c.fill();
     c.restore();
   };
-  if (P === RC_NIGHT || deep > 0.05) {          // the dipped beam, just sitting there
-    const dim = P === RC_NIGHT ? 1 : deep * 0.8;
+  if (rcIsNight(P) || deep > 0.05) {          // the dipped beam, just sitting there
+    const dim = rcIsNight(P) ? 1 : deep * 0.8;
     pool(RC_CAMB + 6, 0, 9, 3.4, 0.14 * dim);
     pool(RC_CAMB + 28, 0, 13, 4.0, 0.10 * dim);
   }
@@ -3371,7 +3394,7 @@ function rcDraw() {
      daylight too: flashing somebody at two in the afternoon used to do nothing
      you could see at all. */
   if (RC.lamp > 0) {
-    const k = RC.lamp * (P === RC_NIGHT || deep > 0.3 ? 1 : 0.8);
+    const k = RC.lamp * (rcIsNight(P) || deep > 0.3 ? 1 : 0.8);
     for (const side of [-1, 1]) {
       pool(RC_CAMB + 4, side * 0.6, 3.0, 1.2, 0.34 * k);   // the spill off the road in front
       pool(RC_CAMB + 10, side * 1.0, 5.0, 1.9, 0.34 * k);
@@ -3432,7 +3455,7 @@ function rcDraw() {
     }
     const shp = t.shape === 'semi' ? 'truck' : t.tuner ? (RC_CARS.find(k => k.id === t.tuner) || {}).shape || 'coupe' : t.shape;
     const m = RC_SHAPES[shp];
-    const paint = P === RC_NIGHT ? rcMix(t.paint, 0, 0.42) : t.paint;
+    const paint = rcIsNight(P) ? rcMix(t.paint, 0, 0.42) : t.paint;
     rcVolume(c, RC_PROF[shp], m.w, m.h, m.len, d => proj(lx + head * d, t.z - camZ + d, o0 + sl * d), paint, P, vx);
     rcBarDark = !!t.parked;
     rcSprite(c, shp, p.x, p.y, p.s, t.paint, P, t.brake > 0, false, null,
@@ -3465,7 +3488,7 @@ function rcDraw() {
      anybody buys. Added rather than painted on, so it lifts the tarmac it is
      lying on instead of covering it, and it is only there when it would be:
      after dark, or inside a tunnel. */
-  if (RC.car.glow && (P === RC_NIGHT || deep > 0.3)) {
+  if (RC.car.glow && (rcIsNight(P) || deep > 0.3)) {
     const r = f.w * 1.1 * me.s, gy = me.y + 3;
     const col = RC.car.glowCol || RC.car.paint;
     const gl = c.createRadialGradient(me.x, gy, 0, me.x, gy, r);
@@ -3474,7 +3497,7 @@ function rcDraw() {
     gl.addColorStop(1, '#000');
     c.save();
     c.globalCompositeOperation = 'lighter';
-    c.globalAlpha = 0.48 * (P === RC_NIGHT ? 1 : deep);
+    c.globalAlpha = 0.48 * (rcIsNight(P) ? 1 : deep);
     c.translate(me.x, gy); c.scale(1, 0.30); c.translate(-me.x, -gy);
     c.fillStyle = gl;
     c.beginPath(); c.arc(me.x, gy, r, 0, 7); c.fill();
@@ -3518,7 +3541,7 @@ function rcDraw() {
     if (gap < 90) {
       const beat = Math.floor(RC.t * 5.5) % 2;
       c.fillStyle = (beat ? 'rgba(255,60,60,' : 'rgba(60,120,255,')
-        + (0.13 * (1 - gap / 90) * (P === RC_NIGHT ? 1.5 : 1)).toFixed(3) + ')';
+        + (0.13 * (1 - gap / 90) * (rcIsNight(P) ? 1.5 : 1)).toFixed(3) + ')';
       c.fillRect(0, 0, w, h);
     }
   }
@@ -3550,7 +3573,7 @@ function rcDraw() {
   if (RC.v > 30 && RC.state !== 'crash') {
     const k = rcClamp((RC.v - 30) / 45, 0, 1);
     const cx = vx, cy = horizon, R = Math.hypot(w, h) * 0.62;
-    c.strokeStyle = P === RC_NIGHT ? 'rgb(210,220,235)' : 'rgb(255,255,255)';
+    c.strokeStyle = rcIsNight(P) ? 'rgb(210,220,235)' : 'rgb(255,255,255)';
     c.lineCap = 'round';
     for (let i = 0; i < 16; i++) {
       const left = i % 2 === 0;
@@ -3597,7 +3620,7 @@ function rcPole(c, a, P, h) {
   c.beginPath(); c.moveTo(x, y - ht); c.lineTo(x - 2.2 * s, y - ht + 0.5 * s); c.stroke();
   c.fillStyle = P.lamp;
   c.fillRect(x - 3.0 * s, y - ht + 0.3 * s, 1.1 * s, 0.4 * s);
-  if (P === RC_NIGHT && s > 3) {
+  if (rcIsNight(P) && s > 3) {
     const g = c.createRadialGradient(x - 2.4 * s, y - ht, 0, x - 2.4 * s, y - ht, 8 * s);
     g.addColorStop(0, 'rgba(255,214,150,.22)'); g.addColorStop(1, 'rgba(255,214,150,0)');
     c.fillStyle = g;
@@ -3632,7 +3655,7 @@ function rcCone(c, x, y, s, P, board) {
   c.beginPath(); c.moveTo(x, y - hh); c.lineTo(x + ww * 0.82, y - hh * 0.1);
   c.lineTo(x - ww * 0.82, y - hh * 0.1); c.closePath(); c.fill();
   if (s > 8) {
-    c.fillStyle = P === RC_NIGHT ? '#f6f1e6' : '#ffffff';
+    c.fillStyle = rcIsNight(P) ? '#f6f1e6' : '#ffffff';
     c.fillRect(x - ww * 0.48, y - hh * 0.62, ww * 0.96, Math.max(1, hh * 0.16));
   }
 }
@@ -3646,7 +3669,7 @@ const RC_MODELS = {
   sedan: {
     body: rcSym([[0.62, -1.47, 0.10], [0.83, -1.12, 0.18], [0.90, -0.66, 0.08], [0.89, -0.30, 0.07], [0.40, -0.26, 0]]),
     draw(c, paint, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.86, -0.56, 0.20);
     rcShell(c, this.body, paint, -1.47, 1.80);
     rcGlass(c, P, -0.58, -1.43, 1.16, 0.36, 0.08);
@@ -3671,7 +3694,7 @@ const RC_MODELS = {
      each throwing its own colour onto the road when it is lit. */
   police: {
     draw(c, paint, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     RC_MODELS.sedan.draw(c, '#edf0f3', P, braking, fine);
     if (fine) {                                       // the battenburg, half height
       for (let i = 0; i < 6; i++) {
@@ -3701,7 +3724,7 @@ const RC_MODELS = {
   hatch: {
     body: rcSym([[0.70, -1.46, 0.10], [0.86, -1.10, 0.20], [0.90, -0.72, 0.08], [0.89, -0.32, 0.07], [0.40, -0.28, 0]]),
     draw(c, paint, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.86, -0.56, 0.20);
     rcShell(c, this.body, paint, -1.46, 1.80);
     rcGlass(c, P, -0.64, -1.41, 1.28, 0.44, 0.08);
@@ -3724,7 +3747,7 @@ const RC_MODELS = {
   suv: {
     body: rcSym([[0.88, -1.95, 0.10], [0.97, -1.64, 0.14], [0.99, -0.62, 0.05], [0.99, -0.46, 0.04], [0.40, -0.46, 0]]),
     draw(c, paint, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.94, -0.72, 0.26);
     rcShell(c, this.body, paint, -1.95, 1.98);
     rcGlass(c, P, -0.78, -1.86, 1.56, 0.52, 0.07);
@@ -3751,7 +3774,7 @@ const RC_MODELS = {
   van: {
     body: rcSym([[0.92, -2.10, 0.10], [0.98, -1.90, 0.10], [0.98, -0.60, 0.04], [0.98, -0.48, 0.03], [0.40, -0.48, 0]]),
     draw(c, paint, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.93, -0.66, 0.24);
     rcShell(c, this.body, paint, -2.10, 1.96);
     if (fine) {                                           // barn doors, their shut line and hinges
@@ -3776,7 +3799,7 @@ const RC_MODELS = {
     body: rcSym([[0.98, -1.34, 0.06], [0.98, -0.60, 0.04], [0.98, -0.46, 0.03], [0.40, -0.46, 0]]),
     cab: rcSym([[0.66, -1.88, 0.10], [0.74, -1.66, 0.08], [0.76, -1.40, 0]]),
     draw(c, paint, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.94, -0.74, 0.26);
     // the cab above, then the gap, then the bed sides and the tailgate
     rcShell(c, this.cab, paint, -1.88, 1.52);
@@ -3799,7 +3822,7 @@ const RC_MODELS = {
   } },
 
   truck: { draw(c, paint, P, braking, fine) {
-    const hw = 1.25, on = P === RC_NIGHT || braking;
+    const hw = 1.25, on = rcIsNight(P) || braking;
     c.fillStyle = '#12151a';                          // twin axles
     for (const sx of [-1, 1]) for (const dx of [0, 0.26]) {
       c.beginPath(); c.roundRect(sx * (1.14 - dx) - (sx < 0 ? 0 : 0.22), -0.90, 0.22, 0.90, [0.02, 0.02, 0.06, 0.06]); c.fill();
@@ -3823,13 +3846,13 @@ const RC_MODELS = {
       c.fillRect(i * 0.30 - 0.15, -0.86, 0.30, 0.16);
     }
     for (const sx of [-1, 1]) {
-      rcLens(c, rcSide([[0.88, -1.34, 0.03], [1.14, -1.34, 0.03], [1.14, -0.92, 0.03], [0.88, -0.92, 0.03]], sx), P === RC_NIGHT, braking, fine);
+      rcLens(c, rcSide([[0.88, -1.34, 0.03], [1.14, -1.34, 0.03], [1.14, -0.92, 0.03], [0.88, -0.92, 0.03]], sx), rcIsNight(P), braking, fine);
       rcGlow(c, sx * 1.0, -1.14, 0.55, on);
     }
   } },
 
   bus: { draw(c, paint, P, braking, fine) {
-    const hw = 1.27, on = P === RC_NIGHT || braking;
+    const hw = 1.27, on = rcIsNight(P) || braking;
     c.fillStyle = '#12151a';
     for (const sx of [-1, 1]) { c.beginPath(); c.roundRect(sx * 1.16 - (sx < 0 ? 0 : 0.24), -0.86, 0.24, 0.86, [0.02, 0.02, 0.06, 0.06]); c.fill(); }
     rcShell(c, rcSym([[1.18, -3.20, 0.14], [1.27, -3.00, 0.12], [1.27, -0.70, 0.04], [0.4, -0.66, 0]]), paint, -3.20, 2.54);
@@ -3843,7 +3866,7 @@ const RC_MODELS = {
       for (let i = 0; i < 4; i++) c.fillRect(-0.76, -1.54 + i * 0.12, 1.52, 0.04);
     }
     for (const sx of [-1, 1]) {
-      rcLens(c, rcSide([[0.98, -1.12, 0.04], [1.24, -1.12, 0.04], [1.24, -0.66, 0.04], [0.98, -0.66, 0.04]], sx), P === RC_NIGHT, braking, fine);
+      rcLens(c, rcSide([[0.98, -1.12, 0.04], [1.24, -1.12, 0.04], [1.24, -0.66, 0.04], [0.98, -0.66, 0.04]], sx), rcIsNight(P), braking, fine);
       rcGlow(c, sx * 1.1, -0.88, 0.5, on);
     }
     c.fillStyle = '#23272d';
@@ -3866,7 +3889,7 @@ const RC_MODELS = {
    searches, and tightens up the longer it has had you. */
 function rcHeliBeam(c, x, y, s, P, hl, me, fade) {
   if (!me || fade <= 0) return;
-  const night = P === RC_NIGHT, t = RC.t;
+  const night = rcIsNight(P), t = RC.t;
   const k = (night ? 1 : 0.42) * fade;
   const bx = x, by = y + s * 1.25;                     // the lamp, under the nose
   c.save();
@@ -3908,7 +3931,7 @@ function rcHeliBeam(c, x, y, s, P, hl, me, fade) {
 // the light landing on the roof of your car, drawn over it
 function rcHeliGlare(c, me, P, fade) {
   if (fade <= 0) return;
-  const k = (P === RC_NIGHT ? 0.20 : 0.08) * fade;
+  const k = (rcIsNight(P) ? 0.20 : 0.08) * fade;
   c.save();
   c.globalCompositeOperation = 'lighter';
   const r = me.s * 1.5, y = me.y - me.s * 1.1;
@@ -3920,7 +3943,7 @@ function rcHeliGlare(c, me, P, fade) {
 
 function rcHeliDraw(c, x, y, s, P, hl, me, fade) {
   if (s * 11 < 3 || fade <= 0) return;
-  const night = P === RC_NIGHT, t = RC.t;
+  const night = rcIsNight(P), t = RC.t;
   c.save();
   c.globalAlpha = fade;
   // a touch over life size, so it still reads as a helicopter 170 m out
@@ -3993,7 +4016,7 @@ function rcSprite(c, shape, x, ground, s, paint, P, braking, mine, trim, lamp) {
   const m = RC_SHAPES[shape];
   if (m.w * s < 1.2) return;
   const model = RC_MODELS[shape] || RC_MODELS.sedan;
-  if (P === RC_NIGHT) paint = rcMix(paint, 0, 0.42);
+  if (rcIsNight(P)) paint = rcMix(paint, 0, 0.42);
   c.save();
   c.translate(x, ground); c.scale(s, s);
   c.globalAlpha = 0.30; c.fillStyle = '#000';
@@ -4074,7 +4097,7 @@ function rcPaint(c, hex, top) {
 }
 
 function rcGlass(c, P, x, y, w, h, r) {
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   c.beginPath();
   if (c.roundRect) c.roundRect(x, y, w, h, r || 0.04); else c.rect(x, y, w, h);
   c.fillStyle = night ? '#0e131a' : '#27333f';
@@ -4231,7 +4254,7 @@ const RC_HERO = {
     prof: [[0, .76, .94, 'roof'], [.18, .73, .96, 'cabin'], [.32, .63, .88, 'glass'], [.46, .84, .80, 'glass'], [.58, .61, .97, 'bonnet'], [.92, .59, .93, 'nose'], [1, .50, .76]],
     body: rcSym([[0.66, -1.08, 0.08], [0.85, -1.02, 0.16], [0.895, -0.82, 0.12], [0.895, -0.52, 0.06], [0.875, -0.24, 0.10], [0.50, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.87, -0.60, 0.21);
     // the cabin: front headrests further away, so higher and smaller, then the rear ones
     c.fillStyle = on ? '#07090c' : '#15191f';
@@ -4278,7 +4301,7 @@ const RC_HERO = {
     prof: [[0, .95, .62, 'roof'], [.10, .91, .74, 'roof'], [.26, 1, .66, 'roof'], [.44, .98, .62, 'glass'], [.60, .66, .96, 'bonnet'], [.92, .60, .88, 'nose'], [1, .48, .66]],
     body: rcSym([[0.60, -1.19, 0.06], [0.82, -1.08, 0.24], [0.96, -0.80, 0.14], [0.96, -0.40, 0.05], [0.92, -0.14, 0.06], [0.40, -0.12, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.94, -0.52, 0.27);
     rcShell(c, this.body, car.paint, -1.19, 1.92);
     // engine cover, louvred glass in a hexagon, under the ducktail
@@ -4336,7 +4359,7 @@ const RC_HERO = {
     prof: [[0, .94, .60, 'roof'], [.10, .90, .72, 'roof'], [.27, 1, .64, 'roof'], [.45, .97, .60, 'glass'], [.60, .64, .96, 'bonnet'], [.92, .58, .86, 'nose'], [1, .46, .64]],
     body: rcSym([[0.50, -1.19, 0.06], [0.78, -1.06, 0.22], [0.965, -0.74, 0.12], [0.965, -0.36, 0.05], [0.92, -0.12, 0.06], [0.40, -0.12, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.95, -0.54, 0.29);
     rcShell(c, this.body, car.paint, -1.19, 1.93);
     // the buttress gaps, open to the road behind
@@ -4393,7 +4416,7 @@ const RC_HERO = {
     prof: [[0, .95, .62, 'roof'], [.10, .91, .74, 'roof'], [.27, 1, .66, 'roof'], [.45, .98, .62, 'glass'], [.61, .66, .96, 'bonnet'], [.92, .60, .88, 'nose'], [1, .48, .66]],
     body: rcSym([[0.58, -1.20, 0.06], [0.82, -1.07, 0.24], [0.965, -0.78, 0.14], [0.96, -0.40, 0.05], [0.92, -0.13, 0.06], [0.40, -0.13, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.95, -0.53, 0.28);
     rcShell(c, this.body, car.paint, -1.20, 1.937);
     rcGlass(c, P, -0.46, -1.17, 0.92, 0.15, 0.05);
@@ -4435,7 +4458,7 @@ const RC_HERO = {
     prof: [[0, .94, .66, 'roof'], [.12, .94, .76, 'roof'], [.30, 1, .70, 'roof'], [.46, .97, .64, 'glass'], [.56, .70, .96, 'bonnet'], [.93, .64, .88, 'nose'], [1, .52, .70]],
     body: rcSym([[0.56, -1.28, 0.08], [0.82, -1.12, 0.24], [0.97, -0.80, 0.14], [0.965, -0.42, 0.05], [0.93, -0.15, 0.06], [0.40, -0.15, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.96, -0.56, 0.29);
     rcShell(c, this.body, car.paint, -1.28, 2.007);
     rcGlass(c, P, -0.50, -1.26, 1.00, 0.22, 0.08);
@@ -4478,7 +4501,7 @@ const RC_HERO = {
     prof: [[0, 1, .72, 'roof'], [.08, .95, .78, 'roof'], [.46, .96, .76, 'glass'], [.62, .71, .97, 'bonnet'], [.93, .67, .93, 'nose'], [1, .56, .76]],
     body: rcSym([[0.66, -1.44, 0.08], [0.87, -1.18, 0.20], [0.945, -0.80, 0.10], [0.94, -0.40, 0.05], [0.90, -0.20, 0.06], [0.40, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.92, -0.58, 0.23);
     rcShell(c, this.body, car.paint, -1.44, 1.89);
     rcGlass(c, P, -0.68, -1.40, 1.36, 0.38, 0.06);
@@ -4532,7 +4555,7 @@ const RC_HERO = {
     prof: [[0, 1, .66, 'roof'], [.10, .93, .74, 'roof'], [.24, .96, .72, 'roof'], [.46, .94, .70, 'glass'], [.62, .69, .97, 'bonnet'], [.92, .65, .92, 'nose'], [1, .55, .76]],
     body: rcSym([[0.72, -1.34, 0.06], [0.86, -1.10, 0.12], [0.893, -0.70, 0.06], [0.886, -0.36, 0.04], [0.86, -0.20, 0.05], [0.40, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.87, -0.56, 0.22);
     rcShell(c, this.body, car.paint, -1.34, 1.785);
     c.fillStyle = on ? '#0e131a' : '#26323f';           // the rear screen, narrowing to the roof
@@ -4591,7 +4614,7 @@ const RC_HERO = {
     prof: [[0, 1, .66, 'roof'], [.10, .96, .74, 'roof'], [.28, 1, .68, 'roof'], [.48, .97, .64, 'glass'], [.64, .70, .96, 'bonnet'], [.93, .65, .90, 'nose'], [1, .53, .72]],
     body: rcSym([[0.52, -1.275, 0.14], [0.78, -1.12, 0.30], [0.905, -0.78, 0.22], [0.90, -0.44, 0.08], [0.86, -0.22, 0.08], [0.40, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.88, -0.58, 0.24);
     rcShell(c, this.body, car.paint, -1.275, 1.81);
     c.fillStyle = on ? '#0e131a' : '#26323f';            // the rear screen, curved
@@ -4654,7 +4677,7 @@ const RC_HERO = {
     prof: [[0, 1, .70, 'roof'], [.14, 1, .76, 'roof'], [.42, .99, .74, 'glass'], [.58, .72, .97, 'bonnet'], [.92, .69, .93, 'nose'], [1, .57, .76]],
     body: rcSym([[0.62, -1.37, 0.10], [0.80, -1.14, 0.20], [0.89, -0.78, 0.10], [0.89, -0.40, 0.06], [0.86, -0.22, 0.06], [0.40, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.87, -0.56, 0.25);
     rcShell(c, this.body, car.paint, -1.37, 1.78);
     c.fillStyle = on ? '#0e131a' : '#26323f';
@@ -4706,7 +4729,7 @@ const RC_HERO = {
     prof: [[0, .98, .66, 'roof'], [.14, .94, .76, 'roof'], [.32, 1, .68, 'roof'], [.50, .97, .64, 'glass'], [.68, .70, .94, 'bonnet'], [.92, .64, .86, 'nose'], [1, .53, .70]],
     body: rcSym([[0.46, -1.31, 0.14], [0.72, -1.18, 0.34], [0.925, -0.76, 0.26], [0.915, -0.44, 0.08], [0.86, -0.22, 0.07], [0.40, -0.21, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.90, -0.54, 0.25);
     rcShell(c, this.body, car.paint, -1.31, 1.85);
     rcGlass(c, P, -0.44, -1.29, 0.88, 0.11, 0.05);
@@ -4755,7 +4778,7 @@ const RC_HERO = {
       [.60, .74, .98, 'bonnet'], [.93, .71, .94, 'nose'], [1, .58, .78]],
     body: rcSym([[0.58, -1.38, 0.12], [0.84, -1.20, 0.22], [0.955, -0.86, 0.14], [0.95, -0.44, 0.06], [0.90, -0.22, 0.08], [0.42, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.93, -0.56, 0.28);
     rcShell(c, this.body, car.paint, -1.38, 1.92);
     c.fillStyle = on ? '#0d1218' : '#23303d';                  // the screen, well raked
@@ -4808,7 +4831,7 @@ const RC_HERO = {
       [.72, .75, .98, 'bonnet'], [.94, .72, .94, 'nose'], [1, .60, .80]],
     body: rcSym([[0.66, -1.46, 0.08], [0.885, -1.38, 0.13], [0.965, -0.90, 0.10], [0.965, -0.44, 0.06], [0.92, -0.22, 0.08], [0.44, -0.20, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.94, -0.58, 0.27);
     // the roof spoiler stands proud of the tailgate, with a fin each side
     c.fillStyle = rcMix(car.paint, 0, 0.18);
@@ -4870,7 +4893,7 @@ const RC_HERO = {
     prof: [[0, 1, .92, 'roof'], [.18, 1, .94, 'roof'], [.60, .99, .92, 'glass'], [.74, .77, .98, 'bonnet'], [.95, .74, .94, 'nose'], [1, .63, .80]],
     body: rcSym([[0.88, -1.96, 0.08], [0.965, -1.72, 0.12], [0.99, -0.70, 0.05], [0.985, -0.50, 0.03], [0.40, -0.50, 0]]),
     draw(c, car, P, braking, fine) {
-    const on = P === RC_NIGHT;
+    const on = rcIsNight(P);
     rcTyres(c, 0.95, -0.76, 0.29);
     rcShell(c, this.body, car.paint, -1.96, 1.98);
     rcGlass(c, P, -0.80, -1.86, 1.60, 0.54, 0.06);
@@ -4938,7 +4961,7 @@ function rcFlame(c, f, k, P, big) {
      duration and then disappeared, which is what made it look switched on
      rather than lit. */
   const heavy = Math.min(2.2, big || 1);
-  const night = P === RC_NIGHT;
+  const night = rcIsNight(P);
   // k is the seconds left on it. A flame is hardest as it leaves and dies off
   // after, so the shape of it over its life is a fast rise and a longer fall.
   const life = Math.max(0, Math.min(1, k / (RC.flameT0 || 0.16)));
@@ -5013,7 +5036,7 @@ function rcHero(c, car, x, ground, s, P, braking, flame) {
   const f = RC_HERO[car.id];
   // paint is darker after dark, or a white car at night is a white car in
   // daylight with the road behind it changed
-  if (P === RC_NIGHT) car = Object.assign({}, car, { paint: rcMix(car.paint, 0, 0.42) });
+  if (rcIsNight(P)) car = Object.assign({}, car, { paint: rcMix(car.paint, 0, 0.42) });
   c.save();
   c.translate(x, ground); c.scale(s, s);
   c.globalAlpha = 0.30; c.fillStyle = '#000';
@@ -5201,7 +5224,7 @@ function rcCar3(c, car, V, P, braking, flame) {
   if (!m) return;
   if (!m.st) { m.tr0 = m.tr0 || m.tr; m.tr = m.tr0 * 1.08; m.st = rc3Build(m); }
   const st = m.st;
-  const night = P === RC_NIGHT, cam = V.cam;
+  const night = rcIsNight(P), cam = V.cam;
   const paint = night ? rcMix(car.paint, 0, 0.42) : car.paint;
   const cols = {
     body: paint, lower: rcMix(paint, 0, 0.14), roof: m.roofCol || paint,
@@ -6470,7 +6493,7 @@ RC_M3.t_police = Object.assign({}, RC_M3.t_sedan, {
    cars and lit the same way: two wheels, a tank and seat, a tail with its
    lamp, a can on the right, and the rider tucked over the tank in a helmet. */
 function rcBike3(c, t, V, P) {
-  const night = P === RC_NIGHT, cam = V.cam, faces = [];
+  const night = rcIsNight(P), cam = V.cam, faces = [];
   const paint = night ? rcMix(t.paint, 0, 0.42) : t.paint, rider = night ? rcMix(t.rider, 0, 0.3) : t.rider;
   const face = (pts, col, n) => {
     const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length, cy = pts.reduce((a, p) => a + p[1], 0) / pts.length, cz = pts.reduce((a, p) => a + p[2], 0) / pts.length;
