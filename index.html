@@ -7721,7 +7721,24 @@ function rcTrafficStep(dt) {
   RC.cones = RC.cones.filter(c => c.z > behind);
 }
 
-/* ---- the car you are driving ---- */
+/* ---- the car you are driving ----
+
+   RC_DRIFT is what full lock asks for: how fast the car crosses the road, in
+   metres a second, for a car with one g of grip. It is a drift rate rather
+   than a steering angle, so the heading it needs falls with speed the way a
+   real steering wheel's useful travel does. Just under two metres a second
+   puts a lane change at a couple of seconds and a couple of degrees of
+   heading, which is what one is.
+
+   RC_SETTLE turns a car's damp figure into how quickly the heading takes up
+   and lets go, in reciprocal seconds. The offset is there so the heavy cars
+   still settle inside a second: at bare damp the Land Cruiser took most of a
+   second to straighten and felt broken rather than heavy. */
+const RC_DRIFT = 1.9;
+const RC_SETTLE = (damp) => 0.9 + 0.7 * damp;
+const RC_HMAX = 0.42;        // heading ceiling, for the crawl out of a crash
+const RC_BANK = 0.5;         // how much of a bend the road and the car take up
+
 function rcDrive(dt) {
   const car = RC.car;
   RC.gear = rcClamp(RC.gear | 0, 0, car.gears.length - 1);
@@ -7820,17 +7837,32 @@ function rcDrive(dt) {
   const rate = dt * 5.5 * car.agile;
   RC.steer += rcClamp(want - RC.steer, -rate, rate);
   const v = Math.max(4, RC.v);
-  const dMax = Math.min(0.55, car.mu * (load / car.mass) * RC_WHEELBASE / (v * v));
-  const delta = rcClamp(RC.steer, -1, 1) * dMax * (off ? 0.55 : 1);
-  RC.yaw += (v / RC_WHEELBASE * delta - RC.v * rcCurve(RC.z)) * dt;
+  const grip = car.mu * (load / car.mass);                 // lateral m/s^2 on offer
+  const dMax = Math.min(0.55, grip * RC_WHEELBASE / (v * v));
+  /* What the stick asks for is a line, not a wheel angle. It used to ask for
+     the most the tyres could take, with the settling the only thing holding
+     the car back from it, which left a held input worth over a g at 115 and
+     thirteen degrees of heading. That crosses a lane in nine tenths of a
+     second and reaches the barrier in under two. Nobody steers a motorway
+     like that.
+
+     Full lock now asks for a drift across the road, and the wheels turn by
+     however much it takes to hold that line against whatever the road is
+     doing underneath. Grip still sets how much drift is on offer, so the
+     Huracan and the Land Cruiser are still different cars, and the tyre limit
+     is still the ceiling the wheel angle is clamped to.
+
+     Half of what the bend is doing is taken up for you, because a motorway
+     bend is banked and the car is set up to track; the other half is still
+     the driver's, which is why a fast bend has to be held. */
+  const hMax = Math.min(RC_HMAX, RC_DRIFT * (grip / RC_G) / v);
+  const psi = rcClamp(RC.steer, -1, 1) * hMax * (off ? 0.55 : 1);
+  const curve = rcCurve(RC.z);
+  const delta = rcClamp((psi - RC.yaw) * RC_SETTLE(car.damp) / v * RC_WHEELBASE
+    + curve * RC_WHEELBASE * RC_BANK, -dMax, dMax);
+  RC.yaw += (v / RC_WHEELBASE * delta - RC.v * curve) * dt;
   // cornering load in g, eased, for the body to lean on
   RC.lat = (RC.lat || 0) + (RC.v * v / RC_WHEELBASE * delta / 9.81 - (RC.lat || 0)) * Math.min(1, dt * 5);
-  /* It settles if you let go. That settling used to run while you were
-     steering too, which capped how fast the car could move across the road at
-     about four metres a second whatever the grip, and aero, which raised the
-     settling as well, half cancelled its own downforce. Held steering now
-     fights only a third of it, so the limit is the tyres, as it should be. */
-  RC.yaw *= Math.max(0, 1 - car.damp * dt * (Math.abs(want) > 0.05 ? 0.5 : 1));
   RC.x += RC.v * RC.yaw * dt;
   RC.z += RC.v * dt;
 
