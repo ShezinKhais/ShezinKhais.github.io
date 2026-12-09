@@ -10248,10 +10248,16 @@ function rcDraw() {
      turning in. Where the car goes is untouched. */
   const hH = RC.yaw * RC_YAW_SHOW, cH = Math.cos(hH), sH = Math.sin(hH);
   /* The body leans out of a corner on its springs, about two degrees at a g,
-     while the wheels stay on the road: the lean fades in from the sills up. */
+     while the wheels stay on the road: the lean fades in from the sills up.
+     Both components come off the same original point. Taking y from an x that
+     had already been leaned left a squared term in it, so the lean was a
+     slight shear rather than the rotation it reads as. */
   const rl = rcClamp((RC.lat || 0) * 0.04, -0.06, 0.06);
   const V3 = { steer: rcClamp(RC.steer, -1, 1) * 0.32, pt: (x, y, z) => {
-    if (rl && y > 0.12) { const f = Math.min(1, (y - 0.12) / 0.4) * rl; x -= y * f; y += x * f; }
+    if (rl && y > 0.12) {
+      const f = Math.min(1, (y - 0.12) / 0.4) * rl, x0 = x;
+      x = x0 - y * f; y = y + x0 * f;
+    }
     const X = RC.x + x * cH + z * sH, Zd = RC_CAMB + z * cH - x * sH;
     const q = proj(X, Zd, off0 + slope0 * (Zd - RC_CAMB));
     return { x: q.x, y: q.y - y * q.s, s: q.s };
