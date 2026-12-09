@@ -30,11 +30,16 @@ jobs:
       - name: The HTML is valid
         run: "$RUNNER_TEMP/tools/node_modules/.bin/html-validate index.html 404.html"
 
-      - name: The page stays inside its size budget
+      # The page is what every visitor downloads, so its budget is the tight one.
+      # The game was half of it until it moved into highway.js, which is fetched
+      # only when someone opens it and so has a budget of its own.
+      - name: The page and the game stay inside their size budgets
         run: |
-          size=$(gzip -9c index.html | wc -c)
-          echo "index.html is $size bytes gzipped (budget 260000)"
-          [ "$size" -le 260000 ]
+          page=$(gzip -9c index.html | wc -c)
+          game=$(gzip -9c highway.js | wc -c)
+          echo "index.html is $page bytes gzipped (budget 150000)"
+          echo "highway.js is $game bytes gzipped (budget 200000)"
+          [ "$page" -le 150000 ] && [ "$game" -le 200000 ]
 
       - name: The scripts that write into the page still find their anchors
         run: |
