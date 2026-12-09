@@ -743,7 +743,7 @@ function rcReset(keepCar) {
   RC.cars = []; RC.cones = []; RC.laidOut = {}; RC.t = 0; RC.top = 0; RC.hits = 0; RC.shake = 0;
   RC.spawnZ = 0; RC.coneZ = 0; RC.flash = 0;
   RC.lamp = 0; RC.flashT = 9; RC.lampAt = null; RC.keys.flash = 0; RC.msgUntil = 0;
-  RC.flame = 0; RC.flameK = 1; RC.flameT0 = 0; RC.lastThrottle = 0; RC.antilag = 0; RC.alNext = 0;
+  RC.flame = 0; RC.flameK = 1; RC.flameT0 = 0; RC.tyreT = RC_TYRE_START; RC.lastThrottle = 0; RC.antilag = 0; RC.alNext = 0;
   RC.msg = (banked ? 'banked ' + rcNum(banked) + '. ' : '')
     + (rcTouchUI ? 'tap drive to start' : 'press enter, or any arrow, to start');
   if (!keepCar) rcApplyCar(RC_CARS[0]);
@@ -1002,6 +1002,31 @@ function rcGripNow() {
   return k;
 }
 
+/* Tyres have a temperature. Road tyres work from about 40 degrees up, so an
+   ordinary drive keeps them in their window and never notices: what costs grip
+   is overheating them. They warm a little from rolling, a lot from braking and
+   from cornering hard, and the air cools them faster the faster you go, so
+   they settle where the driving puts them over about half a minute. Brake
+   hard and often, or lean on them through the bends, and past about 95
+   degrees the surface goes greasy and they slide until they have cooled.
+   A run starts with them warm from the drive out, not stone cold. */
+const RC_TYRE_AIR = 25, RC_TYRE_START = 45;
+function rcTyreStep(dt, braking) {
+  const T = RC.tyreT == null ? RC_TYRE_START : RC.tyreT;
+  const pace = RC.v / 30;                         // per 30 m/s, about 110 km/h
+  const lat = RC.lat || 0;
+  const heat = (0.4 + 4 * lat * lat + 6 * (braking ? 1 : 0)) * pace;
+  const cool = (T - RC_TYRE_AIR) * (0.015 + RC.v * 0.0006);
+  RC.tyreT = rcClamp(T + (heat - cool) * dt, RC_TYRE_AIR, 160);
+}
+function rcTyreGrip() {
+  const T = RC.tyreT == null ? RC_TYRE_START : RC.tyreT;
+  if (T < 40) return 0.9 + 0.1 * rcSmooth(rcClamp((T - RC_TYRE_AIR) / 15, 0, 1));
+  if (T <= 95) return 1;
+  return Math.max(0.8, 1 - 0.006 * (T - 95));    // a fifth of the grip gone at most
+}
+RC_GRIP.push(rcTyreGrip);
+
 function rcDrive(dt) {
   const car = RC.car;
   const mu = car.mu * rcGripNow();      // the grip on offer right now
@@ -1130,6 +1155,7 @@ function rcDrive(dt) {
   // how near the tyres are to letting go, sideways and under the brakes, for the squeal
   RC.slip = Math.abs(RC.lat) / Math.max(0.1, mu * load / car.mass / RC_G);
   RC.brk = braking && RC.v > 6 ? braking : 0;
+  rcTyreStep(dt, braking);
   RC.x += RC.v * RC.yaw * dt;
   RC.z += RC.v * dt;
 
@@ -6715,6 +6741,18 @@ function rcHud(c, w, h, P) {
   }
 
   // tucked in behind something, where the air is doing some of the work
+  /* The tyres, opposite the draft: blue while they are still cold, green in
+     their window, amber as they get hot and red once they are past it and
+     sliding. */
+  if (RC.state === 'run' && RC.tyreT != null) {
+    const T = RC.tyreT;
+    c.font = Math.max(11, 9 * k).toFixed(1) + 'px ' + MONO;
+    c.textAlign = 'right';
+    c.fillStyle = T < 40 ? '#7fb3ff' : T <= 95 ? num : T <= 115 ? '#ffb03a' : bad;
+    c.fillText('TYRES ' + Math.round(T) + '\u00b0C', bx + bw - 9 * k, by - 5 * k);
+    c.textAlign = 'left';
+  }
+
   if (RC.draft > 0.04) {
     c.font = Math.max(11, 9 * k).toFixed(1) + 'px ' + MONO;
     c.textAlign = 'left'; c.fillStyle = 'rgba(122,212,143,' + Math.min(1, RC.draft * 4).toFixed(2) + ')';
