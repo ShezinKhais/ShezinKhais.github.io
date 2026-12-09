@@ -3,16 +3,26 @@
 The portfolio site at [shezinkhais.github.io](https://shezinkhais.github.io/),
 served by GitHub Pages straight from `main`.
 
-The whole site is one file. `index.html` carries its own stylesheet and scripts
-inline, so there is no build step, no bundler and no package manifest: editing
-the file and pushing it is the deploy. Open it from disk and it is the site,
-apart from the webfont, which is the only thing fetched from anywhere.
+The site is two files and no build step. `index.html` carries its own
+stylesheet and scripts inline, and `highway.js` is the driving game behind the
+badge, kept apart because it is half the weight of the whole thing and almost
+nobody who visits ever opens it. There is no bundler and no package manifest:
+editing the files and pushing them is the deploy.
+
+The page fetches its webfont from Google Fonts and its text layout library from
+jsDelivr. The game, once opened, reads and writes the shared leaderboard on
+Supabase. Nothing else is fetched from anywhere.
+
+Opened straight from disk the page works, but the game does not open, because
+browsers will not load a module from a `file://` address. Serve the folder
+instead (see below).
 
 ## What is in the repository
 
 | File | What it is |
 |---|---|
-| `index.html` | The site. Roughly 48 KB of CSS and 410 KB of script, inline. |
+| `index.html` | The site. Roughly 61 KB of CSS and 268 KB of script, inline. |
+| `highway.js` | The driving game, 392 KB, fetched only when someone opens it. The first tap on the badge starts the download. |
 | `404.html` | The not-found page, styled to match. |
 | `cv.pdf` | Linked from the page. |
 | `social.png` | The Open Graph preview image. |
