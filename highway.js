@@ -1478,6 +1478,7 @@ function rcStep(dt) {
      turns, so the car always pointed straight up the screen and slid across
      the road like a crab. Now it takes about half a second. */
   RC.camYaw += (RC.yaw * RC_CAM_YAW - RC.camYaw) * Math.min(1, dt * 2.2);
+  rcGhostStep(dt);
   rcAudioUpdate();
 }
 
@@ -2427,6 +2428,19 @@ const RC_NIGHT = {
   verge: '#0d1116', joint: 'rgba(0,0,0,.22)', rail: ['#3a414a', '#262b32'], post: '#20252b', refl: '#ffb347'
 };
 
+/* The palette this frame is drawn with. The time of day follows the page's own
+   theme: dark is night. Kept as a function of its own so that light which
+   changes over a run can be worked out in one place. */
+function rcPalette() { return rcNight() ? RC_NIGHT : RC_DAY; }
+
+/* Weather and atmosphere, drawn in two passes by rcDraw: under the traffic,
+   for what lies on the road (a wet surface and what it reflects), and over
+   everything but the HUD, for what is in the air (rain, spray, mist). Both
+   are given rcDraw's own projection so they land where the road is. Empty
+   while the weather is fair. */
+function rcAtmosUnder(c, w, h, horizon, P, proj, atZ, camZ) {}
+function rcAtmosOver(c, w, h, horizon, P, proj, atZ, camZ) {}
+
 let rcW = 640, rcH = 360, rcDpr = 1;
 function rcSize() {
   const box = raceCv.parentElement;
@@ -3286,7 +3300,7 @@ function rcVolume(c, prof, mw, mh, len, at, paint, P, vx) {
 
 function rcDraw() {
   const c = rcC, w = rcW, h = rcH;
-  const P = rcNight() ? RC_NIGHT : RC_DAY;
+  const P = rcPalette();
   /* The lens widens a little as the speed builds, which stretches everything
      near the edges and makes it stream past faster, and the camera picks up
      the road through its mount. The buzz is tied to distance travelled, not
@@ -3369,6 +3383,8 @@ function rcDraw() {
     c.globalAlpha = 1;
   }
   rcTunnelShell(c, pts, base, P, w, h, camZ, atW);
+
+  rcAtmosUnder(c, w, h, horizon, P, proj, atZ, camZ);
 
   /* The headlights, under the traffic rather than painted over it, and as two
      soft pools rather than a beam with edges: a polygon left two hard black
@@ -3475,6 +3491,8 @@ function rcDraw() {
     rcHeliBeam(c, g.x, y, g.s * 1.3, P, hl, me, fade * Math.min(1, hl.t / 1.2));
     rcHeliDraw(c, g.x, y, g.s, P, hl, me, fade);
   }
+
+  rcGhostDraw(c, proj, atZ, camZ, P);
 
   // the car you are in, drawn as itself rather than as a set of proportions
   const f = RC_HERO[RC.car.id];
@@ -3590,12 +3608,15 @@ function rcDraw() {
     c.globalAlpha = 1; c.lineCap = 'butt';
   }
 
+  rcAtmosOver(c, w, h, horizon, P, proj, atZ, camZ);
+
   if (RC.flash > 0) {
     c.fillStyle = 'rgba(255,170,60,' + (RC.flash * 0.3).toFixed(3) + ')';
     c.fillRect(0, 0, w, h);
   }
   rcVignette(c, w, h);
   rcHud(c, w, h, P);
+  rcMirrorDraw(c, w, h, P);
 }
 
 // one gradient, kept, because it never changes until the canvas is resized
@@ -6787,6 +6808,15 @@ const RC_HELD = {
    browser's shortcut and is left alone. */
 const RC_UPSHIFT = { e: 1, x: 1, ']': 1, '+': 1, '=': 1, Shift: 1 };
 const RC_DOWNSHIFT = { q: 1, z: 1, '[': 1, '-': 1, _: 1, Control: 1 };
+
+/* ---- the ghost and the mirror ----
+   A ghost is your best run driven again beside you, and the mirror is the road
+   behind. rcStep calls rcGhostStep every step while the game runs, and rcDraw
+   calls rcGhostDraw just before your own car and rcMirrorDraw after the HUD.
+   All three are empty until they are written. */
+function rcGhostStep(dt) {}
+function rcGhostDraw(c, proj, atZ, camZ, P) {}
+function rcMirrorDraw(c, w, h, P) {}
 
 /* ---- the leaderboard ----
    A run that beats your personal best on its difficulty asks for a name, and
