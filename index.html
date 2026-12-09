@@ -921,8 +921,20 @@
     animation:gIn .16s ease;
   }
   @keyframes gIn { from{opacity:0} to{opacity:1} }
+  /* Without the blur the scrim does all the work on its own, so it has to be
+     darker. Both overlays depend on this. */
+  @supports not ((backdrop-filter:blur(4px)) or (-webkit-backdrop-filter:blur(4px))) {
+    #game { background:rgba(0,0,0,.86); }
+    #race { background:rgba(0,0,0,.88); }
+  }
   .gbox {
-    background:var(--panel-hi); border:1px solid var(--sn-mid); padding:18px;
+    /* The panel colour is translucent, which is fine over a blurred backdrop
+       and not fine without one: the page behind stays legible through it and
+       the game becomes unreadable. Painting it as an image over an opaque
+       base keeps the intended tone and makes it solid. */
+    background-color:var(--bg);
+    background-image:linear-gradient(var(--panel-hi),var(--panel-hi));
+    border:1px solid var(--sn-mid); padding:18px;
     max-width:min(94vw,440px); width:100%;
     box-shadow:0 26px 70px rgba(0,0,0,.45);
   }
@@ -963,7 +975,13 @@
     animation:gIn .16s ease;
   }
   .rbox {
-    background:var(--panel-hi); border:1px solid var(--sn-mid); padding:18px;
+    /* The panel colour is translucent, which is fine over a blurred backdrop
+       and not fine without one: the page behind stays legible through it and
+       the game becomes unreadable. Painting it as an image over an opaque
+       base keeps the intended tone and makes it solid. */
+    background-color:var(--bg);
+    background-image:linear-gradient(var(--panel-hi),var(--panel-hi));
+    border:1px solid var(--sn-mid); padding:18px;
     max-width:min(96vw,880px); width:100%; margin:auto;
     box-shadow:0 26px 70px rgba(0,0,0,.45);
   }
