@@ -7485,7 +7485,7 @@ const RC = {
   score: 0, mult: 1, multAt: -9, slowFor: 0, draft: 0, pops: [],
   heat: 0, cop: null, lurk: null, heli: null, chaseFor: 0, awayFor: 0, nearFor: 0,
   lamp: 0, flashT: 9, lampAt: null, msgUntil: 0, level: 'busy', laidOut: {},
-  flame: 0, flameK: 1, lastThrottle: 0
+  flame: 0, flameK: 1, flameT0: 0, lastThrottle: 0
 };
 try { RC.level = localStorage.getItem('raceLevel') || 'busy'; } catch {}
 if (!RC_LEVELS[RC.level]) RC.level = 'busy';
@@ -7513,7 +7513,7 @@ function rcReset(keepCar) {
   RC.cars = []; RC.cones = []; RC.laidOut = {}; RC.t = 0; RC.top = 0; RC.hits = 0; RC.shake = 0;
   RC.spawnZ = 0; RC.coneZ = 0; RC.flash = 0;
   RC.lamp = 0; RC.flashT = 9; RC.lampAt = null; RC.keys.flash = 0; RC.msgUntil = 0;
-  RC.flame = 0; RC.flameK = 1; RC.lastThrottle = 0; RC.antilag = 0; RC.alNext = 0;
+  RC.flame = 0; RC.flameK = 1; RC.flameT0 = 0; RC.lastThrottle = 0; RC.antilag = 0; RC.alNext = 0;
   RC.msg = (banked ? 'banked ' + rcNum(banked) + '. ' : '')
     + (rcTouchUI ? 'tap drive to start' : 'press enter, or any arrow, to start');
   if (!keepCar) rcApplyCar(RC_CARS[0]);
@@ -9071,6 +9071,11 @@ function rcShiftPop(car) {
 function rcFire(strength) {
   const k = 1 + (RC.car.flame || 0) * 1.5;
   RC.flame = Math.max(RC.flame, (0.07 + 0.12 * strength) * k);
+  /* How long this one has to burn, kept so the drawing can tell how far
+     through it is. Without it the fade was measured against a fixed 0.16s,
+     and a fully tuned car's flame lasts about a second, so it held full
+     strength for the first six sevenths of its life and then cut out. */
+  RC.flameT0 = RC.flame;
   RC.flameK = Math.max(RC.flameK || 1, k);
   rcPop(strength * (0.85 + (RC.car.flame || 0) * 0.45));
 }
@@ -11620,61 +11625,91 @@ const RC_HERO = {
    the single hexagonal one of the Huracan read differently. */
 function rcFlame(c, f, k, P, big) {
   if (!f.pipes) return;
-  /* Seen from directly behind, a flame out of a pipe is a bloom, not a
-     tongue: you are looking down the length of it. So it is drawn as a hot
-     core inside a soft halo, sized in centimetres the way a pipe is, and the
-     tune buys a bigger one rather than a different shape. Concentric rings of
-     orange, blue and white at half a metre across read as a dartboard, which
-     is what a full length flame turned into here. */
+  /* Seen from directly behind, a flame out of a pipe is a bloom rather than a
+     tongue: you are looking down the length of it. But a bloom is not a
+     target. This drew five circles on one centre, orange then blue then
+     white, so it read as a dartboard, and it painted the blue heart last and
+     widest, covering the hot middle it was meant to sit under.
+
+     Three things changed. It composites additively, because fire is light
+     rather than paint. The flicker comes off the clock instead of
+     Math.random, which picked a new size every frame and read as noise rather
+     than as burning. And k, the flame's remaining life, is finally used: it
+     was accepted and ignored, so every flame held full strength for its whole
+     duration and then disappeared, which is what made it look switched on
+     rather than lit. */
   const heavy = Math.min(2.2, big || 1);
   const night = P === RC_NIGHT;
-  if (heavy > 1.3) {
-    // what it throws on the road it has just left
-    const r = f.w * 0.45 * heavy;
-    const g0 = c.createRadialGradient(0, 0.06, 0, 0, 0.06, r);
-    g0.addColorStop(0, 'rgba(255,146,54,' + (night ? 0.20 : 0.10).toFixed(3) + ')');
-    g0.addColorStop(1, 'rgba(255,120,40,0)');
-    c.save(); c.scale(1, 0.42);
-    c.fillStyle = g0;
-    c.beginPath(); c.arc(0, 0.14, r, 0, 7); c.fill();
-    c.restore();
-  }
+  // k is the seconds left on it. A flame is hardest as it leaves and dies off
+  // after, so the shape of it over its life is a fast rise and a longer fall.
+  const life = Math.max(0, Math.min(1, k / (RC.flameT0 || 0.16)));
+  // Hardest at the moment it lights and falling away after. An earlier curve
+  // here peaked halfway through the decay instead, which put the weakest part
+  // of the flame at the bang.
+  const bloom = Math.pow(life, 0.55);
+  if (bloom <= 0.02) return;
+  const t = performance.now() / 1000;
   const map = RC.car && RC.car.flameMap;
-  for (const [px, py] of f.pipes) {
-    if (map) {
-      // the map's flame: a long hot tongue with a blue heart
-      const r = (0.07 + Math.random() * 0.05) * heavy;
-      const g = c.createRadialGradient(px, py, 0, px, py, r * 3.4);
-      g.addColorStop(0, 'rgba(255,190,90,.75)'); g.addColorStop(0.4, 'rgba(255,140,40,.40)');
-      g.addColorStop(1, 'rgba(255,110,30,0)');
-      c.fillStyle = g; c.beginPath(); c.arc(px, py, r * 3.4, 0, 7); c.fill();
-    }
-    /* The size is the tune's, not the tune's times the strength's: taking
-       both put a thirty centimetre core on a car whose pipes are eighty
-       millimetres across, and the three of them ran into one fireball. */
-    const rl = (0.05 + Math.random() * 0.035) * heavy;
-    const halo = c.createRadialGradient(px, py, 0, px, py, rl * 2.6);
-    halo.addColorStop(0, 'rgba(255,186,96,.46)');
-    halo.addColorStop(0.45, 'rgba(255,132,36,.22)');
-    halo.addColorStop(1, 'rgba(255,120,40,0)');
-    c.fillStyle = halo;
-    c.beginPath(); c.arc(px, py, rl * 2.6, 0, 7); c.fill();
-    c.fillStyle = 'rgba(255,138,42,.94)';
-    c.beginPath(); c.ellipse(px, py, rl, rl * 0.88, 0, 0, 7); c.fill();
-    c.fillStyle = 'rgba(255,218,132,.95)';
-    c.beginPath(); c.ellipse(px, py, rl * 0.52, rl * 0.46, 0, 0, 7); c.fill();
-    c.fillStyle = 'rgba(255,248,232,.9)';
-    c.beginPath(); c.ellipse(px, py, rl * 0.22, rl * 0.20, 0, 0, 7); c.fill();
-    if (map) {
-      // the blue heart, over the top: unburnt fuel lighting off at the tip
-      const bh = c.createRadialGradient(px, py, 0, px, py, rl * 0.75);
-      bh.addColorStop(0, 'rgba(235,242,255,.95)'); bh.addColorStop(0.45, 'rgba(110,150,255,.85)');
-      bh.addColorStop(1, 'rgba(80,120,255,0)');
-      c.fillStyle = bh; c.beginPath(); c.arc(px, py, rl * 0.75, 0, 7); c.fill();
-    }
-  }
-}
 
+  // what it throws on the road it has just left
+  if (heavy > 1.3) {
+    const r = f.w * 0.40 * heavy * (0.70 + 0.30 * bloom);
+    const a = (night ? 0.22 : 0.11) * bloom;
+    const g0 = c.createRadialGradient(0, 0.06, 0, 0, 0.06, r);
+    g0.addColorStop(0, 'rgba(255,146,54,' + a.toFixed(3) + ')');
+    g0.addColorStop(1, 'rgba(255,120,40,0)');
+    c.save(); c.scale(1, 0.42); c.fillStyle = g0;
+    c.beginPath(); c.arc(0, 0.14, r, 0, 7); c.fill(); c.restore();
+  }
+
+  c.save();
+  c.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < f.pipes.length; i++) {
+    const px = f.pipes[i][0], py = f.pipes[i][1];
+    // each pipe burns on its own phase, so three pipes do not pulse as one
+    const ph = i * 2.4 + px * 31;
+    const fl = 0.78 + 0.22 * Math.sin(t * 37 + ph) * Math.sin(t * 23.3 + ph * 1.7);
+    const rl = (0.050 + 0.017 * fl) * heavy * (0.60 + 0.40 * bloom);
+
+    /* The plume as three lobes at small offsets rather than one circle: the
+       edge comes out ragged, and each lobe sits a little higher than the one
+       under it because hot gas goes up. */
+    for (let j = 0; j < 3; j++) {
+      const ox = px + Math.sin(t * 19 + ph + j * 2.1) * rl * 0.30;
+      const oy = py - rl * (0.18 + j * 0.26) * (0.60 + 0.40 * fl);
+      const rr = rl * (2.0 - j * 0.45);
+      const a = (0.30 - j * 0.07) * bloom;
+      const g = c.createRadialGradient(ox, oy, 0, ox, oy, rr);
+      g.addColorStop(0, 'rgba(255,190,96,' + a.toFixed(3) + ')');
+      g.addColorStop(0.45, 'rgba(255,128,34,' + (a * 0.55).toFixed(3) + ')');
+      g.addColorStop(1, 'rgba(210,60,20,0)');
+      c.save(); c.translate(ox, oy); c.scale(1, 1.25); c.translate(-ox, -oy);
+      c.fillStyle = g; c.beginPath(); c.arc(ox, oy, rr, 0, 7); c.fill(); c.restore();
+    }
+
+    if (map) {
+      /* Unburnt fuel lights off at the mouth, so the blue belongs at the base
+         and around the hot middle, not over it. Drawn as a ring, with nothing
+         in the centre, or adding it to the core just turns the core blue. */
+      const br = rl * 1.05 * (0.60 + 0.40 * fl);
+      const bg = c.createRadialGradient(px, py, 0, px, py, br);
+      bg.addColorStop(0, 'rgba(60,110,255,0)');
+      bg.addColorStop(0.55, 'rgba(120,170,255,' + (0.50 * bloom).toFixed(3) + ')');
+      bg.addColorStop(1, 'rgba(50,90,255,0)');
+      c.fillStyle = bg; c.beginPath(); c.arc(px, py, br, 0, 7); c.fill();
+    }
+
+    // the hot middle, small and just above the mouth
+    const cx = px + Math.sin(t * 29 + ph) * rl * 0.12, cy = py - rl * 0.26;
+    const core = c.createRadialGradient(cx, cy, 0, cx, cy, rl * 0.70);
+    core.addColorStop(0, 'rgba(255,250,236,' + (0.82 * bloom).toFixed(3) + ')');
+    core.addColorStop(0.42, 'rgba(255,214,128,' + (0.70 * bloom).toFixed(3) + ')');
+    core.addColorStop(1, 'rgba(255,150,50,0)');
+    c.save(); c.translate(cx, cy); c.scale(1, 1.15); c.translate(-cx, -cy);
+    c.fillStyle = core; c.beginPath(); c.arc(cx, cy, rl * 0.70, 0, 7); c.fill(); c.restore();
+  }
+  c.restore();
+}
 function rcHero(c, car, x, ground, s, P, braking, flame) {
   const f = RC_HERO[car.id];
   // paint is darker after dark, or a white car at night is a white car in
