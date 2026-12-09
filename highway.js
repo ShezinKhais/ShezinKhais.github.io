@@ -825,16 +825,49 @@ function rcTrafficStep(dt) {
   for (const c of RC.cars) {
     if (c.parked) continue;                         // on the shoulder, waiting
     const lanes = rcLanes(c.z);
-    const [lead] = rcNeighbours(all, c.z, c.lane, c);
-    const gap = lead ? lead.z - c.z - RC_SHAPES[c.shape].len : 1e4;
-    let a = rcIdm(c.v, c.v0, gap, lead ? c.v - lead.v : 0, c.cop && lead && lead.player ? 0.18 : 1);
+    let [lead] = rcNeighbours(all, c.z, c.lane, c);
+    /* A patrol car on a chase follows you whichever lane it is in, unless
+       something is between the two of you. It used to follow only what was in
+       its own lane, so a car pulling out of the hard shoulder after you was in
+       no lane of yours while it crossed, never braked for you, and was past you
+       by the time it settled: stop, and it drove straight through and away. */
+    const chasing = c.cop && c === RC.cop;
+    if (chasing && me.z > c.z && (!lead || me.z < lead.z)) lead = me;
+    const onYou = chasing && lead === me;
+    /* Sitting on your bumper rather than in it. Two and a half metres more than
+       a car following traffic leaves, because from closer than that a car that
+       cannot stop dead is already touching you. */
+    const gap = lead ? lead.z - c.z - RC_SHAPES[c.shape].len - (onYou ? 2.5 : 0) : 1e4;
+    /* The following model plans its arrival at the speed of the car ahead using
+       a comfortable 2.2 m/s^2 of braking, so from a hundred metres back it
+       starts easing off and takes the best part of a minute to close. A patrol
+       car on a chase closes hard while it is a long way back, so there its
+       closing speed counts for about a third as much in that plan; within
+       twenty metres it counts in full, so it settles onto your bumper rather
+       than arriving on it. */
+    const far = onYou ? rcClamp((gap - 20) / 40, 0, 1) : 0;
+    let a = rcIdm(c.v, c.v0, gap, lead ? (c.v - lead.v) * (1 - 0.65 * far) : 0, c.cop && lead && lead.player ? 0.18 : 1);
+    /* And it never runs into you. The following model only answers the gap, so
+       when you stamp on the brakes in front of it, it reacted too late and hit
+       you. If it is closing on you, it brakes at least as hard as stopping
+       within the gap it has left takes. */
+    if (onYou) {
+      const closing = c.v - lead.v;
+      const need = closing > 0 ? (closing * closing) / (2 * Math.max(0.5, gap)) : 0;
+      // only once it matters: a long way back the figure is tiny, and taking
+      // it every time kept a faster patrol car from ever gaining on you
+      if (need > 3) a = Math.min(a, -need);
+    }
 
     // lane changes: only while settled in a lane, and never into a gap that
     // would make the car behind brake hard
     c.wait -= dt;
     if (c.cop) {
-      // they go where you are, and they take the lane as soon as they are settled
-      if (Math.abs(c.lane - c.target) < 0.04)
+      /* They go where you are, and they take your lane as soon as they are
+         settled, but only from clearly behind you. Moving across from beside
+         you, or from a car's length back, put a patrol car into the side or the
+         back of a car that had just stopped. */
+      if (Math.abs(c.lane - c.target) < 0.04 && RC.z - c.z > 12)
         c.target = rcClamp(Math.round(RC.x / RC_LANE - 0.5), 0, Math.round(lanes - 1));
     } else if (Math.abs(c.lane - c.target) < 0.02 && c.wait <= 0) {
       c.lane = c.target;
@@ -885,9 +918,14 @@ function rcTrafficStep(dt) {
     if (c.check > 0) { c.check -= dt; a = -5.5; }
     // a patrol car on a shout drives harder than the traffic it is cutting through
     if (c.cop && a > 0) a *= RC_COP_PUNCH;
-    a = rcClamp(a, -6, c.cop ? RC_A * RC_COP_PUNCH : RC_A);
+    // a patrol car on you can out-brake the car it is following, or a stab of
+    // the brakes in front of it at speed becomes it driving into you
+    a = rcClamp(a, onYou ? -14 : -6, c.cop ? RC_A * RC_COP_PUNCH : RC_A);
     c.brake = a < -0.6 || c.check > 0 ? 1 : Math.max(0, c.brake - dt * 3);
-    c.v = Math.max(3, c.v + a * dt);
+    /* Traffic never quite stops, which keeps a queue moving. A patrol car that
+       has you does stop: with the same floor it could not halt behind a car
+       that had pulled up, and crept into it instead. */
+    c.v = Math.max(onYou ? 0 : 3, c.v + a * dt);
     c.z += c.v * dt;
     if (c.weave !== undefined) c.weave += dt * c.weaveRate;   // a bike never quite holds a line
   }
@@ -1158,24 +1196,15 @@ const RC_COP_GONE = 420;      // metres of clear air that counts as lost
 const RC_COP_HAD = 18;        // and how close they have to sit to have you
 const RC_COP_PUNCH = 3.2;     // how much harder than traffic a patrol car accelerates
 const RC_COP_EDGE = 7;        // m/s over your speed they will chase at
+const RC_COP_TOP = 88;        // m/s, a ceiling above anything in the garage
+const RC_COP_HEADWAY = 0.45;  // seconds behind you that still counts as on your tail
 
 function rcCopStep(dt) {
   const kph = RC.v * 3.6;
   RC.heat = rcClamp(RC.heat + dt * (kph > RC_COP_AT ? (kph - RC_COP_AT) / 500 : -0.18), 0, 2.2);
 
-  // a car on the shoulder ahead: does it see you go by, and how fast?
-  const lurk = RC.lurk;
-  if (lurk) {
-    const dz = RC.z - lurk.z;                     // positive once you are past it
-    if (RC.cars.indexOf(lurk) < 0 || dz > 260) { RC.lurk = null; }
-    // it reacts once you are by, never in front of you: pulling out into the
-    // lane ahead of a car doing twice its speed is the trap this replaced
-    else if (dz > 6 && dz < 40 && kph > RC_COP_AT) rcCopSpot(lurk);
-  }
-
   const cop = RC.cop;
   if (!cop) {
-    if (RC.lurk) return;
     // one comes along sooner the hotter you are running
     if (RC.heat > 1 && Math.random() < dt * (0.05 + RC.heat * 0.06)) {
       if (Math.random() < 0.45) rcCopLurk(); else rcCopJoin();
@@ -1189,7 +1218,12 @@ function rcCopStep(dt) {
      there rather than driving into the back of you: they want you stopped,
      not wrapped round a lorry, and a patrol car that rams is a different
      game. */
-  cop.v0 = Math.min(80, Math.max(RC.v + RC_COP_EDGE, 36));
+  /* Faster the further back it is, so a car that has fallen behind makes the
+     ground up rather than trailing you at a fixed gap: up to 25 m/s over your
+     speed a long way back, settling to RC_COP_EDGE once it is on you. The
+     ceiling is above the top speed of anything in the garage, so a straight
+     road is not an escape; traffic, lane changes and tunnels are. */
+  cop.v0 = Math.min(RC_COP_TOP, Math.max(RC.v + RC_COP_EDGE + Math.min(25, dist * 0.06), 36));
   RC.chaseFor += dt;
 
   // with the helicopter on you the car can always be told where you are
@@ -1206,7 +1240,11 @@ function rcCopStep(dt) {
     }
   } else RC.awayFor = 0;
 
-  if (dist < RC_COP_HAD) {
+  /* Having you is sitting on your tail: within RC_COP_HAD, plus the distance
+     you cover in RC_COP_HEADWAY seconds. A fixed 18 m was shorter than the gap
+     a patrol car's own following leaves at motorway speed, so above about 150
+     it could sit behind you all day and never be close enough to count. */
+  if (dist < RC_COP_HAD + RC.v * RC_COP_HEADWAY) {
     RC.nearFor += dt;
     if (RC.nearFor > 5) { RC.score = 0; RC.mult = 1; rcCrash('pulled over'); rcCopDrop(); }
   } else RC.nearFor = Math.max(0, RC.nearFor - dt * 0.6);
@@ -1227,11 +1265,15 @@ function rcCopJoin() {
   rcSay('police, behind you');
 }
 
-/* Parked on the hard shoulder, far enough ahead to be seen coming: just past
-   the edge line, where it is in nobody's lane and only a car that runs onto
-   the shoulder can hit it. */
+/* A speed trap: a patrol car parked on the hard shoulder that you have just
+   gone past. It used to wait three to five hundred metres ahead, in plain
+   view, which put a police car in front of you. It is behind you now, just out
+   of sight of the camera, and the first you know of it is its lights coming up
+   behind you, which is how a speed trap works. Go past it under the limit and
+   it lets you go: nothing happens and you never knew it was there. */
 function rcCopLurk() {
-  const z = RC.z + 340 + Math.random() * 160;
+  if (RC.v * 3.6 <= RC_COP_AT) return;
+  const z = RC.z - (RC_CAMB + 4 + Math.random() * 6);
   if (rcWorksAt(z) || rcInTunnel(z)) return;     // no shoulder to sit on there
   const lane = (rcWidth(z) + 1.0) / RC_LANE - 0.5;
   const cop = {
@@ -1240,7 +1282,7 @@ function rcCopLurk() {
     mood: 'deaf', flashes: 0, check: 0, cop: true, parked: true, behind: false
   };
   RC.cars.push(cop);
-  RC.lurk = cop;
+  rcCopSpot(cop);
 }
 
 // it saw you: lights, siren, and off the shoulder into the inside lane
