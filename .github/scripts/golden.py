@@ -139,7 +139,17 @@ def _clip(out):
     name = "Cognitive_Learning_Intelligence_Platform"
     if not (repos / name).exists():
         return
-    d = json.load(open(repos / name / "docs" / "load-test-results.json"))
+    # The repository grouped its docs into folders on 2026-12-07 and this file
+    # moved into docs/operations/. The old place is still tried so that a
+    # revert there does not break this again, and if neither holds it the run
+    # says where it looked rather than failing on a bare missing file.
+    tried = [repos / name / "docs" / "operations" / "load-test-results.json",
+             repos / name / "docs" / "load-test-results.json"]
+    found = next((t for t in tried if t.exists()), None)
+    if found is None:
+        sys.exit("C.L.I.P load test results not found; looked in: "
+                 + ", ".join(str(t.relative_to(repos / name)) for t in tried))
+    d = json.load(open(found))
     sc = {x["name"]: x for x in d["scenarios"]}
     fig = lambda s, k: sc.get(s, {}).get("figures", {}).get(k)
     out["commits"][name] = head(name)
