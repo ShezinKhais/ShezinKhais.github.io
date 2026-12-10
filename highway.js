@@ -5268,6 +5268,26 @@ function rc3Build(m) {
     const h = s => Math.max(s.pts[5][1], s.k > 0.5 ? s.pts[5][1] : s.pts[8][1]);
     return rcLerp(h(a), h(b), t);
   };
+  /* The body's own outline at any point along it, and the height of its top
+     surface at any point across it. Parts used to be seated on deckAt, which
+     is the height on the centreline: on a crowned boot lid that put a strut
+     half a metre out hanging in the air above the real surface, and a flat
+     lip's ends floating off the shoulders. */
+  m.secAt = (u, j) => {
+    let i = 0; while (i < st.length - 2 && st[i + 1].u < u) i++;
+    const a = st[i], b = st[i + 1], t = rcClamp((u - a.u) / ((b.u - a.u) || 1), 0, 1);
+    return [rcLerp(a.pts[j][0], b.pts[j][0], t), rcLerp(a.pts[j][1], b.pts[j][1], t)];
+  };
+  m.topAt = (z, x) => {
+    const u = rcClamp(z / L, 0, 1), ax = Math.abs(x);
+    let y = m.secAt(u, 4)[1];
+    for (let j = 4; j < 8; j++) {
+      const p = m.secAt(u, j), q = m.secAt(u, j + 1);
+      if (ax <= p[0] && ax >= q[0]) { y = rcLerp(q[1], p[1], (ax - q[0]) / ((p[0] - q[0]) || 1)); break; }
+      if (ax < q[0]) y = q[1];
+    }
+    return y;
+  };
   /* Normals at the points, averaged from the strips around each one, so the
      body can be shaded smoothly: a panel blends from the light at one edge to
      the light at the other instead of being one flat tone, which is what made
@@ -5331,16 +5351,29 @@ function rcCar3(c, car, V, P, braking, flame) {
   const sA = (car.stage && car.stage.aero) || 0, sW = (car.stage && car.stage.weight) || 0;
   const xp = [];
   const hatch = m.cab[0] < 0.1;
-  const own = (m.parts || []).find(p => p.x[1] - p.x[0] > 1.2 && p.y[0] > 0.9);
-  if (own && sA >= 2) xp.push({ x: own.x, y: [own.y[1], own.y[1] + 0.025 + 0.02 * sA], z: [own.z[0], own.z[0] + 0.02] });
-  if (!own && sA >= 1) {
-    const base = hatch ? m.roof - 0.01 : m.deckR + 0.01, zr = hatch ? m.len * m.cab[0] : 0;
-    if (sA === 1) xp.push({ x: [-(m.w - 0.14), m.w - 0.14], y: [base, base + 0.045], z: [zr, zr + 0.12], col: 'paint' });
+  /* Where a fitted spoiler goes: on the trailing edge of the roof if the roof
+     really runs to the back of the car (an estate, a Land Cruiser), on the
+     tail otherwise. Asking only whether the cabin starts near the back put
+     the Huracan's, the 720S's, the 458's and the 911's on a line at roof
+     height, a fifth of a metre above their engine covers. */
+  const roofEdge = hatch && m.topAt(m.len * m.cab[0] + 0.2, 0) > m.roof - 0.1;
+  /* The wing on the car: its own, or the one the garage fitted, as numbers
+     for one builder (rcCar3's foil, below). A car with a wing of its own
+     gets a gurney on it for every stage rather than a second wing; a lip is
+     not a wing, so a car with only a lip gets a gurney on the lip at stage
+     one and the fitted wing over it after that. Stage one on a bare tail is
+     a ducktail, two a wing on posts with small plates, three a bigger wing
+     hung from swan necks with tall plates and a gurney. */
+  const own = m.wing && !m.wing.lip ? m.wing : null;
+  let fit = null;
+  if (!own && sA >= (m.wing ? 2 : 1)) {
+    const zr = roofEdge ? m.len * m.cab[0] - 0.02 : sA >= 3 ? -0.03 : 0;
+    if (sA === 1) fit = { half: Math.min(m.w - 0.14, roofEdge ? m.roofW : 9), te: zr, chord: 0.12, t: 0.022, aoa: roofEdge ? -0.06 : 0.32, y: -0.002, follow: 1, skirt: 1, col: 'carbon' };
     else {
-      const top = base + 0.10 + 0.05 * sA, half = m.w - (sA >= 3 ? 0.04 : 0.12);
-      xp.push({ x: [-half, half], y: [top, top + 0.04], z: [zr, zr + 0.26 + 0.04 * sA] });
-      for (const sx of [-1, 1]) xp.push({ x: sx < 0 ? [-0.42, -0.38] : [0.38, 0.42], y: [base, top], z: [zr + 0.08, zr + 0.16] });
-      if (sA >= 3) for (const sx of [-1, 1]) xp.push({ x: sx < 0 ? [-half - 0.03, -half] : [half, half + 0.03], y: [top - 0.10, top + 0.08], z: [zr, zr + 0.40] });
+      const c3 = sA >= 3, ch = c3 ? 0.30 : 0.24;
+      fit = { half: m.w - (c3 ? 0.04 : 0.12), te: zr, chord: ch, t: 0.036, aoa: 0.12, y: m.topAt(zr + ch * 0.6, 0) + (c3 ? 0.22 : 0.15), col: 'carbon',
+        legs: [{ x: 0.40, kind: c3 ? 'swan' : 'post', s: [0.3, 0.7], w: 0.03 }], gurney: c3 ? 0.02 : 0,
+        ep: c3 ? [[-0.14, -0.10], [1.0, -0.08], [1.12, 0.11], [-0.08, 0.09]] : [[-0.05, -0.05], [1.04, -0.04], [1.07, 0.05], [-0.05, 0.05]] };
     }
   }
   if (sA >= 2) xp.push({ x: [-(m.w * (1 - m.noseIn) - 0.02), m.w * (1 - m.noseIn) - 0.02], y: [0.06, 0.09], z: [m.len - 0.06, m.len + 0.07] });
@@ -5349,31 +5382,15 @@ function rcCar3(c, car, V, P, braking, flame) {
     xp.push({ x: [x - 0.10, x + 0.10].sort((a, b) => a - b), y: [m.noseH * 0.55, m.noseH * 0.55 + 0.02], z: [m.len - 0.20, m.len - 0.02] });
   }
   if (sW >= 3) xp.push({ x: [0.50, 0.58], y: [0.16, 0.30], z: [-0.03, 0.0], col: 'tow' });
-  // door mirrors, at the foot of the windscreen pillars
-  if (!m.noMirrors) {
-    const zm = m.len * (m.cab[1] - m.fs * 0.85), hwm = m.hwAt(zm / m.len), ym = rcLerp(m.beltR, m.beltF, zm / m.len) + 0.10;
-    for (const sx of [-1, 1]) {
-      const x0 = sx * (hwm - 0.02), x1 = sx * (hwm + 0.13);
-      // the far one is behind the cabin from here, so it goes under the body
-      xp.push({ x: [Math.min(x0, x1), Math.max(x0, x1)], y: [ym, ym + 0.11], z: [zm - 0.04, zm + 0.07], col: 'paint',
-        layer: sx * cam[0] < 0 ? 'under' : 'over' });
-    }
-  }
-  if (m.activeWing) {
-    // the LFA's wing, flush at a crawl and standing up from about 80 km/h
-    const up = car === RC.car && RC.state === 'run' ? rcClamp((RC.v * 3.6 - 80) / 40, 0, 1) : 0;
-    const y0 = (m.deckAt ? m.deckAt(0.17) : m.deckR) + 0.004 + up * 0.10;
-    xp.push({ x: [-(m.w - 0.20), m.w - 0.20], y: [y0, y0 + 0.035], z: [0.04, 0.30], col: 'carbon', layer: 'over' });
-    if (up > 0.05) for (const sx of [-1, 1]) xp.push({ x: sx < 0 ? [-0.34, -0.31] : [0.31, 0.34], y: [y0 - 0.1, y0], z: [0.12, 0.18], col: 'carbon', layer: 'over' });
-  }
   /* Seat everything on the body. Wings, lips and their struts were placed at
      fixed heights, and with the tail rolled over they hovered above it: a
      part that starts near the deck now starts on it, and a strut or endplate
      reaches down to it. */
   const allParts = (m.parts || []).concat(xp).map(b => {
     if (b.col === 'seat' || b.col === 'trim' || b.col === 'tow' || b.layer === 'under' || b.z[0] > m.len * 0.5) return b;
-    const zm = (b.z[0] + b.z[1]) / 2, dk = m.deckAt(zm);
-    const narrow = b.x[1] - b.x[0] < 0.12 && b.z[1] - b.z[0] < 0.12;   // a strut, not an endplate
+    const zm = (b.z[0] + b.z[1]) / 2, narrow = b.x[1] - b.x[0] < 0.12 && b.z[1] - b.z[0] < 0.12;   // a strut, not an endplate
+    // the surface under the part, where it is across the car, not on the centreline
+    const dk = m.topAt(zm, narrow ? (b.x[0] + b.x[1]) / 2 : 0);
     if (narrow && b.y[1] - b.y[0] > 0.05) return Object.assign({}, b, { y: [dk - 0.02, b.y[1]] });   // struts, endplates
     if (Math.abs(b.y[0] - dk) < 0.08) return Object.assign({}, b, { y: [dk - 0.005, dk - 0.005 + (b.y[1] - b.y[0])] });  // lips
     return b;
@@ -5396,6 +5413,136 @@ function rcCar3(c, car, V, P, braking, flame) {
     if (nx * (cam[0] - cx) + ny * (cam[1] - cy) + nz * (cam[2] - cz) <= 0) return;
     list.push({ P3, mat, n: [nx, ny, nz], d: Math.hypot(cam[0] - cx, cam[1] - cy, cam[2] - cz), meta });
   };
+  // a solid between two rings of corners, the same number in each: the sides, and both ends closed
+  const prism = (list, A, B, mat) => {
+    const n = A.length * 2, ref = [0, 0, 0];
+    for (const p of A.concat(B)) { ref[0] += p[0] / n; ref[1] += p[1] / n; ref[2] += p[2] / n; }
+    for (let i = 0; i < A.length; i++) { const k = (i + 1) % A.length; add(list, [A[i], A[k], B[k], B[i]], mat, null, ref); }
+    add(list, A, mat, null, ref); add(list, B.slice().reverse(), mat, null, ref);
+  };
+  /* Door mirrors. They were a box at a fixed height over the shoulder, as far
+     out as the widest point of the hips, drawn after everything else. So they
+     floated clear of the body with nothing holding them on, and nothing could
+     ever be in front of them: from behind a Land Cruiser both were painted
+     across the tailgate glass. Now each one is an arm from the foot of the
+     side glass, at that car's own section, out to a pod with the glass in
+     its back, and they go in with the body's own faces, so the tail and the
+     rear pillars hide them where they should. */
+  if (!m.noMirrors) {
+    const um = rcClamp(m.cab[1] - m.fs * 0.3, m.cab[0] + 0.05, 0.95), zm = um * m.len;
+    const [xg, yg] = m.secAt(um, 5), hwm = m.hwAt(um);
+    const xi = Math.max(xg + 0.05, hwm - 0.07), xo = Math.max(hwm + 0.09 + 0.05 * (m.box || 0), xi + 0.15), yb = yg + 0.02, yt = yb + 0.10;
+    for (const sx of [-1, 1]) {
+      const ring = (z, x0, x1, y0, y1) => [[sx * x0, y0, z], [sx * x1, y0, z], [sx * x1, y1, z], [sx * x0, y1, z]];
+      prism(faces, ring(zm - 0.015, xg - 0.03, xi + 0.02, yg - 0.01, yb + 0.035), ring(zm + 0.035, xg - 0.03, xi + 0.02, yg - 0.01, yb + 0.035), 'paint');
+      prism(faces, ring(zm - 0.03, xi, xo, yb, yt), ring(zm + 0.07, xi + 0.01, xo - 0.04, yb + 0.02, yt - 0.015), 'paint');
+      add(faces, ring(zm - 0.033, xi + 0.015, xo - 0.015, yb + 0.012, yt - 0.012), 'glass', [0, 0, -1]);
+    }
+  }
+  /* A solid of constant width across the car from an outline in its side
+     view, lit by the outline's own winding so a hooked shape (a swan neck)
+     faces the right way all round. */
+  const slab = (list, poly, xa, xb, mat) => {
+    let ar = 0;
+    for (let i = 0; i < poly.length; i++) { const p = poly[i], q = poly[(i + 1) % poly.length]; ar += p[0] * q[1] - q[0] * p[1]; }
+    const sg = ar > 0 ? 1 : -1, lo = Math.min(xa, xb), hi = Math.max(xa, xb);
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i], q = poly[(i + 1) % poly.length];
+      add(list, [[lo, p[1], p[0]], [hi, p[1], p[0]], [hi, q[1], q[0]], [lo, q[1], q[0]]], mat, [0, -(q[0] - p[0]) * sg, (q[1] - p[1]) * sg]);
+    }
+    add(list, poly.map(p => [hi, p[1], p[0]]), mat, [1, 0, 0]);
+    add(list, poly.map(p => [lo, p[1], p[0]]), mat, [-1, 0, 0]);
+  };
+  /* A wing from its numbers. The section is an inverted aerofoil, thick near
+     the front and fine at the back, cambered towards the road, set at its
+     angle about the leading edge; lift and rot move it from there, which is
+     all the active wings do. A wing that follows the body (a lip, a panel
+     let into the deck) takes the height of the surface under it at each
+     point across the car. Plates close the ends, posts stand from the
+     surface to its underside, swan necks rise in front of it and hook over
+     onto its top, and arms reach up from the deck to a moving one. */
+  const foil = (wg, lift, rot, gur) => {
+    const ch = wg.chord, zle = wg.te + ch, T = wg.t, a = (wg.aoa || 0) + rot, ca = Math.cos(a), sa = Math.sin(a);
+    const cm = (wg.cam != null ? wg.cam : 0.04) * ch, col = wg.col || 'carbon';
+    const ht = s_ => 5 * T * (0.2969 * Math.sqrt(s_) - 0.126 * s_ - 0.3516 * s_ * s_ + 0.2843 * s_ ** 3 - 0.1036 * s_ ** 4) + 0.002;
+    const mc = s_ => -4 * cm * s_ * (1 - s_);
+    const S = [0, 0.03, 0.1, 0.22, 0.4, 0.6, 0.8, 1], sec = [];
+    for (const s_ of S) sec.push([s_, mc(s_) + ht(s_)]);
+    for (let i = S.length - 2; i > 0; i--) sec.push([S[i], mc(S[i]) - ht(S[i])]);
+    const base = x => wg.y + lift + (wg.follow ? Math.max(m.topAt(zle, x), m.topAt(zle - ch / 2, x)) : 0);
+    const P = (x, s_, h) => [x, base(x) + s_ * ch * sa + h * ca, zle - s_ * ch * ca + h * sa];
+    const up = s_ => mc(s_) + ht(s_), dn = s_ => mc(s_) - ht(s_);
+    const xs = [];
+    const nx = wg.follow ? 10 : 1;
+    for (let i = 0; i <= nx; i++) xs.push(-wg.half + 2 * wg.half * i / nx);
+    for (let i = 0; i < nx; i++) {
+      const x0 = xs[i], x1 = xs[i + 1], xm = (x0 + x1) / 2, ref = P(xm, 0.35, mc(0.35));
+      for (let k = 0; k < sec.length; k++) {
+        const e0 = sec[k], e1 = sec[(k + 1) % sec.length];
+        add(parts, [P(x0, ...e0), P(x0, ...e1), P(x1, ...e1), P(x1, ...e0)], col, null, ref);
+      }
+      if (gur > 0 && !wg.flap) {           // the gurney, standing up off the trailing edge
+        const g0 = P(x0, 1, up(1)), g1 = P(x1, 1, up(1)), d = [0, gur * ca, gur * sa];
+        add(parts, [g0, g1, [x1, g1[1] + d[1], g1[2] + d[2]], [x0, g0[1] + d[1], g0[2] + d[2]]], 'dark', [0, sa, -ca]);
+      }
+      if (wg.skirt) {                      // a lip is solid down to the body under its trailing edge
+        const l0 = P(x0, 1, dn(1)), l1 = P(x1, 1, dn(1));
+        add(parts, [l0, l1, [x1, m.topAt(l1[2], x1) - 0.01, l1[2]], [x0, m.topAt(l0[2], x0) - 0.01, l0[2]]], col, [0, 0, -1]);
+      }
+    }
+    for (const sx of [-1, 1]) {
+      const xe = sx * wg.half;
+      if (wg.ep) slab(parts, wg.ep.map(([s_, h]) => { const q = P(xe, s_, h); return [q[2], q[1]]; }), xe, xe + sx * 0.012, wg.epCol || col);
+      else add(parts, sec.map(e => P(xe, ...e)), col, [sx, 0, 0]);
+      for (const L of wg.legs || []) {
+        const xl = sx * L.x, w2 = (L.w || 0.03) / 2, lc = L.col || col, [s0, s1] = L.s || [0.3, 0.7];
+        const t0 = P(xl, s0, dn(s0) + 0.004), t1 = P(xl, s1, dn(s1) + 0.004), rk = L.rake || 0;
+        let poly;
+        if (L.kind === 'swan') {
+          const le = P(xl, 0, 0), u0 = P(xl, 0.5, up(0.5) - 0.004), u1 = P(xl, 0.18, up(0.18) - 0.004), zf = le[2] + 0.13;
+          poly = [[zf + 0.05, m.topAt(zf + 0.05, xl) - 0.01], [zf + 0.03, le[1] + 0.02], [le[2] + 0.05, le[1] + 0.10], [le[2] - 0.03, le[1] + 0.115],
+            [u0[2], u0[1]], [u1[2], u1[1]], [le[2] + 0.005, le[1] + 0.06], [zf - 0.025, le[1] - 0.005], [zf - 0.03, m.topAt(zf - 0.03, xl) - 0.01]];
+        } else {
+          // a post stands where its top is; an arm's foot stays where the wing rests
+          const f0 = L.kind === 'arm' ? zle - s0 * ch : t0[2] + rk, f1 = L.kind === 'arm' ? zle - s1 * ch : t1[2] + rk;
+          const b0 = m.topAt(f0, xl) - 0.01, b1 = m.topAt(f1, xl) - 0.01;
+          if (Math.min(t0[1] - b0, t1[1] - b1) < 0.012) continue;
+          poly = [[f0, b0], [t0[2], t0[1]], [t1[2], t1[1]], [f1, b1]];
+        }
+        slab(parts, poly, xl - w2, xl + w2, lc);
+      }
+    }
+    if (wg.flap) {                         // a second element over the trailing edge
+      const f = wg.flap, q = P(0, 0.86, up(0.86) + f.gap);
+      foil({ half: wg.half - 0.01, te: q[2] - f.chord, chord: f.chord, t: f.t || 0.014, aoa: a + f.aoa, cam: 0.02, y: q[1] - lift, col: f.col }, lift, 0, gur);
+    }
+  };
+  /* Active aero. The wings that move on the real car move here: up as the
+     speed comes, and on the 720S stood up as an airbrake under hard braking
+     from speed, then let down again. Each runs to its target like a
+     hydraulic ram, gathering speed and then slowing into place, never a
+     snap. Only your own car moves its wing; traffic and the thumbnails show
+     it at rest. The state lives on the car's own entry here. */
+  let lift = 0, rot = 0;
+  const act = m.wing && m.wing.active;
+  if (act) {
+    const S = m.aeroS || (m.aeroS = { up: 0, br: 0, vu: 0, vb: 0, dep: false, brk: false, t: 0 });
+    const live = car === RC.car && !V.still;
+    if (live) {
+      const now = performance.now() / 1000, dt = rcClamp(now - S.t, 0, 0.1), kph = RC.state === 'run' ? RC.v * 3.6 : 0;
+      const brake = !!(RC.keys && RC.keys.down);
+      S.t = now;
+      if (kph >= act.on) S.dep = true; else if (kph < act.off) S.dep = false;
+      if (act.brake && brake && kph > act.brake) S.brk = true; else if (!brake || kph < act.brake * 0.5) S.brk = false;
+      const ram = (x, v, to, rate) => { v += (rcClamp((to - x) * 7, -rate, rate) - v) * Math.min(1, dt * 9); return [rcClamp(x + v * dt, 0, 1), v]; };
+      [S.up, S.vu] = ram(S.up, S.vu, S.dep ? (act.full ? 0.55 + 0.45 * rcSS(act.on, act.full, kph) : 1) : 0, 1.4);
+      [S.br, S.vb] = ram(S.br, S.vb, S.brk ? 1 : 0, 2.6);
+    }
+    const up = live ? S.up : 0, br = live ? S.br : 0;
+    lift = rcLerp(act.lift * up, act.bLift || 0, br); rot = rcLerp(act.aoa * up, act.bAoa || 0, br);
+  }
+  if (m.wing) foil(m.wing, lift, rot, own ? (own.gurney || 0) + (sA ? 0.008 + 0.01 * sA : 0) : sA === 1 ? 0.02 : 0);
+  if (fit) foil(fit, 0, 0, fit.gurney || 0);
   // the body: both sides, strip by strip
   for (let i = 0; i < st.length - 1; i++) {
     const a = st[i], b = st[i + 1];
@@ -5472,7 +5619,13 @@ function rcCar3(c, car, V, P, braking, flame) {
        Deciding by position along the car alone drew the Land Cruiser's step
        across its rear wheel from the front and its roof rails over the glass. */
     const xc = (x0 + x1) / 2, zc = (z0 + z1) / 2;
-    const farX = Math.abs(xc) > 0.3 && Math.sign(xc) !== Math.sign(cam[0]);
+    /* Except on the deck behind the cabin: a wing's uprights stand in front of
+       the rear glass from anywhere behind the car. Sent under the body, both
+       of them vanished from straight behind (the sign of a camera on the
+       centreline is zero, so both counted as far) and the far one in every
+       corner, which left the wing floating. */
+    const onDeck = zc < m.len * 0.25 && y0 > m.gc + (m.beltR - m.gc) * 0.8;
+    const farX = !onDeck && Math.abs(xc) > 0.3 && Math.sign(xc) !== Math.sign(cam[0]);
     const farZ = (zc - m.len / 2) * (cam[2] - m.len / 2) < 0 && Math.abs(zc - m.len / 2) > m.len * 0.3;
     const parts_ = b.layer === 'under' ? nose : b.layer === 'over' ? parts : farX || farZ ? nose : parts;
     const v = (x, y, z) => [x, y, z];
@@ -5981,9 +6134,12 @@ const RC_M3 = {
     beltR: 1.02, beltF: 0.92, deckR: 1.06, deck0: 1.08, deck1: 0.98, noseH: 0.74,
     cab: [0.05, 0.60], roof: 1.42, rs: 0.13, fs: 0.15, roofW: 0.62, crown: 0.05,
     crease: 0.09, tumble: 0.07, hip: 0.09, fender: 0.07, hipH: 0.55, tailIn: 0.04, tailLen: 0.06, noseIn: 0.16, noseLen: 0.22,
-    parts: [{ x: [-0.80, 0.80], y: [1.30, 1.335], z: [0.02, 0.30] },
-      { x: [-0.82, -0.79], y: [1.22, 1.36], z: [0.02, 0.30] }, { x: [0.79, 0.82], y: [1.22, 1.36], z: [0.02, 0.30] },
-      { x: [-0.38, -0.34], y: [1.06, 1.30], z: [0.12, 0.20] }, { x: [0.34, 0.38], y: [1.06, 1.30], z: [0.12, 0.20] }],
+    parts: [],
+    /* The FK8's wing: black, on two posts that stand on the tailgate above the
+       inner ends of the lamps, with big angular plates cut away underneath. */
+    wing: { half: 0.80, te: 0.02, chord: 0.28, y: 1.30, t: 0.04, aoa: 0.08, col: 'carbon',
+      legs: [{ x: 0.44, kind: 'post', s: [0.36, 0.66], w: 0.035, rake: 0.03 }],
+      ep: [[-0.08, -0.07], [0.45, -0.11], [1.05, -0.06], [1.10, 0.07], [0.25, 0.07], [-0.10, 0.02]] },
     pipes: [[-0.17, -0.24], [0, -0.24], [0.17, -0.24]],
     tail(c, S, car, on, braking, fine) {
       c.fillStyle = '#121418'; c.beginPath(); c.roundRect(-0.50, -1.00, 1.00, 0.10, 0.02); c.fill();
@@ -6007,8 +6163,10 @@ const RC_M3 = {
     beltR: 0.99, beltF: 0.90, deckR: 1.00, deck0: 1.02, deck1: 0.94, noseH: 0.70,
     cab: [0.24, 0.62], roof: 1.36, rs: 0.09, fs: 0.12, roofW: 0.62, crown: 0.02,
     crease: 0.08, tumble: 0.05, hip: 0.05, fender: 0.03, tailIn: 0.01, tailLen: 0.05, noseIn: 0.12, noseLen: 0.2,
-    parts: [{ x: [-0.80, 0.80], y: [1.14, 1.17], z: [0.02, 0.26], col: 'paint' },
-      { x: [-0.57, -0.52], y: [1.00, 1.14], z: [0.08, 0.16], col: 'paint' }, { x: [0.52, 0.57], y: [1.00, 1.14], z: [0.08, 0.16], col: 'paint' }],
+    parts: [],
+    // body coloured on two broad swept uprights, and the adjustable flap in black over its trailing edge
+    wing: { half: 0.80, te: 0.03, chord: 0.23, y: 1.14, t: 0.034, aoa: 0.04, col: 'paint',
+      legs: [{ x: 0.545, kind: 'post', s: [0.10, 0.90], w: 0.05, rake: 0.06 }], flap: { chord: 0.075, gap: 0.012, aoa: 0.30, col: 'carbon' } },
     pipes: [[0.50, -0.19]],
     tail(c, S, car, on, braking, fine) {
       // the four rounds, the thing every R34 is known by
@@ -6030,8 +6188,10 @@ const RC_M3 = {
     beltR: 0.92, beltF: 0.80, deckR: 0.94, deck0: 0.98, deck1: 0.88, noseH: 0.58,
     cab: [0.26, 0.60], roof: 1.275, rs: 0.12, fs: 0.14, roofW: 0.60, crown: 0.15,
     crease: 0.0, tumble: 0.10, hip: 0.07, fender: 0.04, tailIn: 0.15, tailLen: 0.22, noseIn: 0.20, noseLen: 0.30,
-    parts: [{ x: [-0.80, 0.80], y: [1.20, 1.235], z: [0.00, 0.26], col: 'paint' },
-      { x: [-0.82, -0.76], y: [0.94, 1.22], z: [0.04, 0.18], col: 'paint' }, { x: [0.76, 0.82], y: [0.94, 1.22], z: [0.04, 0.18], col: 'paint' }],
+    parts: [],
+    // the hoop: a body coloured blade whose uprights are its ends, standing on the corners of the boot
+    wing: { half: 0.80, te: 0.01, chord: 0.25, y: 1.20, t: 0.034, aoa: 0.04, col: 'paint',
+      legs: [{ x: 0.79, kind: 'post', s: [0.06, 0.78], w: 0.06, rake: 0.07 }] },
     pipes: [[0.55, -0.22]],
     tail(c, S, car, on, braking, fine) {
       // a smoked panel across the whole tail with the four rounds glowing through it
@@ -6052,7 +6212,7 @@ const RC_M3 = {
     beltR: 0.95, beltF: 0.86, deckR: 0.98, deck0: 0.99, deck1: 0.92, noseH: 0.68,
     cab: [0.27, 0.64], roof: 1.37, rs: 0.07, fs: 0.13, roofW: 0.62, crown: 0.06,
     crease: 0.06, tumble: 0.06, hip: 0.07, fender: 0.06, tailIn: 0.05, tailLen: 0.10, noseIn: 0.15, noseLen: 0.20,
-    parts: [{ x: [-0.55, 0.55], y: [0.99, 1.02], z: [0.02, 0.12], col: 'paint' }],
+    parts: [], wing: { lip: 1, half: 0.55, te: 0.02, chord: 0.10, t: 0.02, aoa: 0.22, y: -0.004, follow: 1, skirt: 1, col: 'paint' },
     pipes: [[-0.50, -0.17], [-0.36, -0.17], [0.36, -0.17], [0.50, -0.17]],
     tail(c, S, car, on, braking, fine) {
       // the L lamps: wide on the wing, a narrow return onto the boot lid
@@ -6075,6 +6235,10 @@ const RC_M3 = {
     cab: [0.05, 0.62], roof: 1.30, rs: 0.40, fs: 0.14, roofW: 0.55, crown: 0.15,
     crease: 0, tumble: 0.15, hip: 0.15, fender: 0.07, hipH: 0.62, tailIn: 0.15, tailLen: 0.24, noseIn: 0.22, noseLen: 0.30, noseCurve: 1.1,
     glassTop: [0.18, 0.44], grille: [0.01, 0.15],
+    /* The 992's spoiler is the trailing edge of the engine lid: flush at a
+       crawl, out at 90 km/h, out further and steeper by 150, in below 60. */
+    wing: { lip: 1, half: 0.60, te: 0.0, chord: 0.13, t: 0.022, aoa: 0, y: -0.008, follow: 1, col: 'paint',
+      legs: [{ x: 0.36, kind: 'arm', s: [0.3, 0.6], w: 0.03, col: 'carbon' }], active: { lift: 0.055, aoa: 0.22, on: 90, off: 60, full: 150 } },
     pipes: [[-0.28, -0.20], [0.28, -0.20]],
     tail(c, S, car, on, braking, fine) {
       // the light bar right across the tail, and the name under it
@@ -6095,7 +6259,7 @@ const RC_M3 = {
     beltR: 0.99, beltF: 0.92, deckR: 1.00, deck0: 1.02, deck1: 0.97, noseH: 0.78,
     cab: [0.20, 0.55], roof: 1.38, rs: 0.17, fs: 0.14, roofW: 0.60, crown: 0.05,
     crease: 0.09, tumble: 0.07, hip: 0.11, fender: 0.03, tailIn: 0.03, tailLen: 0.05, noseIn: 0.10, noseLen: 0.18,
-    parts: [{ x: [-0.62, 0.62], y: [1.00, 1.03], z: [0.0, 0.10], col: 'paint' }],
+    parts: [], wing: { lip: 1, half: 0.62, te: 0.0, chord: 0.10, t: 0.02, aoa: 0.25, y: -0.004, follow: 1, skirt: 1, col: 'paint' },
     pipes: [[-0.40, -0.18], [-0.28, -0.18], [0.28, -0.18], [0.40, -0.18]],
     tail(c, S, car, on, braking, fine) {
       // a black recessed panel, three vertical bars in each lamp, the pony in the middle
@@ -6169,7 +6333,10 @@ const RC_M3 = {
     beltR: 0.96, beltF: 0.78, deckR: 1.00, deck0: 1.04, deck1: 0.86, noseH: 0.60,
     cab: [0.22, 0.56], roof: 1.26, rs: 0.22, fs: 0.15, roofW: 0.56, crown: 0.10,
     crease: 0.05, tumble: 0.12, hip: 0.11, fender: 0.06, tailIn: 0.06, tailLen: 0.10, noseIn: 0.16, noseLen: 0.22,
-    intake: [0.24, 0.30], rim: '#c8ccd2', activeWing: true,
+    intake: [0.24, 0.30], rim: '#c8ccd2',
+    // the wing lies in the deck and rises on two arms from 80 km/h, and goes down again below 40
+    wing: { half: 0.745, te: 0.04, chord: 0.26, t: 0.03, aoa: 0, y: -0.006, follow: 1, col: 'carbon',
+      legs: [{ x: 0.32, kind: 'arm', s: [0.35, 0.6], w: 0.03 }], active: { lift: 0.10, aoa: 0.08, on: 80, off: 40 } },
     pipes: [[-0.085, -0.56], [0.085, -0.56], [0, -0.45]],
     tail(c, S, car, on, braking, fine) {
       const hw = S.hw;
@@ -6200,7 +6367,12 @@ const RC_M3 = {
     crease: 0.04, tumble: 0.26, hip: 0.15, fender: 0.05, tailIn: 0.07, tailLen: 0.10, noseIn: 0.30, noseLen: 0.36, noseCurve: 1.35,
     noseDrop: 0.08, tailBulge: 0.08, tailLean: 0.05,
     glassDeck: [0.24, 0.38], intake: [0.27, 0.41], rim: '#202327', doorLen: 0.30,
-    parts: [{ x: [-0.80, 0.80], y: [0.93, 0.965], z: [0.02, 0.22], col: 'paint' }],
+    /* The airbrake: the trailing edge of the deck between the lamps is the
+       wing. It rises and takes some angle as the speed builds, and under hard
+       braking from speed it stands up steeply on its rams, then settles. */
+    parts: [], wing: { half: 0.74, te: 0.0, chord: 0.22, t: 0.028, aoa: 0, y: -0.008, follow: 1, col: 'paint',
+      legs: [{ x: 0.28, kind: 'arm', s: [0.3, 0.55], w: 0.035, col: 'carbon' }],
+      active: { lift: 0.08, aoa: 0.16, on: 60, off: 45, full: 200, brake: 100, bLift: 0.15, bAoa: 1.0 } },
     pipes: [[-0.12, -0.60], [0.12, -0.60]], pipeR: 0.05,
     /* 720S: the tail is mostly open, a black mesh with the gearbox behind it,
        framed by lamps as thin as a pencil line that run along the top and
@@ -6234,7 +6406,7 @@ const RC_M3 = {
     crease: 0.05, tumble: 0.22, hip: 0.17, fender: 0.07, tailIn: 0.09, tailLen: 0.14, noseIn: 0.27, noseLen: 0.33, noseCurve: 1.3,
     noseDrop: 0.08, tailBulge: 0.09, tailLean: 0.05,
     glassDeck: [0.20, 0.39], intake: [0.30, 0.40], doorLen: 0.30,
-    parts: [{ x: [-0.62, 0.62], y: [0.95, 0.975], z: [0.0, 0.08], col: 'paint' }],
+    parts: [], wing: { lip: 1, half: 0.62, te: 0.0, chord: 0.08, t: 0.02, aoa: 0.30, y: -0.004, follow: 1, skirt: 1, col: 'paint' },
     pipes: [[-0.12, -0.36], [0.12, -0.36], [0, -0.27]], pipeR: 0.05,
     /* 458 Italia: one big round lamp high on each corner, set into the body
        rather than a strip, a black grille between them, the prancing horse in
@@ -6264,9 +6436,11 @@ const RC_M3 = {
     beltR: 0.97, beltF: 0.80, deckR: 1.00, deck0: 1.04, deck1: 0.88, noseH: 0.64,
     cab: [0.12, 0.48], roof: 1.284, rs: 0.20, fs: 0.14, roofW: 0.58, crown: 0.1,
     crease: 0.04, tumble: 0.10, hip: 0.13, fender: 0.06, tailIn: 0.11, tailLen: 0.16, noseIn: 0.14, noseLen: 0.24,
-    parts: [{ x: [-0.86, 0.86], y: [1.17, 1.21], z: [0.0, 0.28] },
-      { x: [-0.32, -0.28], y: [1.00, 1.17], z: [0.10, 0.18] }, { x: [0.28, 0.32], y: [1.00, 1.17], z: [0.10, 0.18] },
-      { x: [-0.88, -0.85], y: [1.10, 1.24], z: [0.0, 0.28] }, { x: [0.85, 0.88], y: [1.10, 1.24], z: [0.0, 0.28] }],
+    parts: [],
+    // the fixed wing: carbon, set steep, on two posts, with tall curved plates and a gurney
+    wing: { half: 0.86, te: 0.0, chord: 0.28, y: 1.17, t: 0.04, aoa: 0.12, col: 'carbon', gurney: 0.012,
+      legs: [{ x: 0.30, kind: 'post', s: [0.35, 0.68], w: 0.03, rake: 0.02 }],
+      ep: [[-0.06, -0.12], [0.85, -0.15], [1.10, -0.07], [1.13, 0.10], [0.35, 0.09], [-0.07, 0.03]] },
     pipes: [[-0.13, -0.25], [0.13, -0.25]],
     tail(c, S, car, on, braking, fine) {
       for (const sx of [-1, 1]) {
@@ -6679,7 +6853,7 @@ function rcThumb(cv, car) {
   }
   const sc = Math.min(70 / (x1 - x0), 37 / (y1 - y0)), ox = 38 - (x0 + x1) / 2 * sc, oy = 21 - (y0 + y1) / 2 * sc;
   const V = { pt: (x, y, z) => { const r = raw(x, y, z); return { x: ox + r[0] * sc, y: oy + r[1] * sc, s: sc * r[2] }; },
-    cam: [-D * sn, camY, -D * cs + mid] };
+    cam: [-D * sn, camY, -D * cs + mid], still: true };   // still: active wings shown at rest
   rcCar3(c, car, V, rcNight() ? RC_NIGHT : RC_DAY, false, 0);
 }
 
