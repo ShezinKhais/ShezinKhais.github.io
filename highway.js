@@ -6893,10 +6893,340 @@ const RC_DOWNSHIFT = { q: 1, z: 1, '[': 1, '-': 1, _: 1, Control: 1 };
    A ghost is your best run driven again beside you, and the mirror is the road
    behind. rcStep calls rcGhostStep every step while the game runs, and rcDraw
    calls rcGhostDraw just before your own car and rcMirrorDraw after the HUD.
-   All three are empty until they are written. */
-function rcGhostStep(dt) {}
-function rcGhostDraw(c, proj, atZ, camZ, P) {}
-function rcMirrorDraw(c, w, h, P) {}
+
+   RC_VIEW is the one place either can be switched off. Recording carries on
+   with the ghost hidden, so a best run is never lost for having looked away.
+   rcViewSet is what a button calls, and the choice is kept the way the other
+   settings are. */
+const RC_VIEW = { ghost: true, mirror: true };
+try {
+  RC_VIEW.ghost = localStorage.getItem('raceGhostOn') !== '0';
+  RC_VIEW.mirror = localStorage.getItem('raceMirrorOn') !== '0';
+} catch {}
+function rcViewSet(what, on) {
+  if (what !== 'ghost' && what !== 'mirror') return;
+  RC_VIEW[what] = !!on;
+  try { localStorage.setItem(what === 'ghost' ? 'raceGhostOn' : 'raceMirrorOn', on ? '1' : '0'); } catch {}
+}
+
+/* A trace is {car, z, p}: the car's id, how far the run got, and a flat list
+   of four numbers a sample (time, along, across, heading). One sample every
+   0.12 s is about 1.5 m at motorway speed, and the drawing interpolates
+   between them. A very long run halves its own density rather than growing
+   without limit, so the largest a stored ghost gets is about 90 kB. It is
+   kept per difficulty, beside the best distance, under raceGhost_<level>. */
+const RC_GHOST_EVERY = 0.12, RC_GHOST_MAX = 3600;
+const rcGhostBank = {};            // level -> a trace, or null; read from storage once
+
+// whatever came out of storage is only believed once it has the right shape
+function rcGhostValid(g) {
+  if (!g || typeof g !== 'object' || !Array.isArray(g.p) || typeof g.car !== 'string') return null;
+  const p = g.p, n = p.length;
+  if (n < 16 || n % 4 || n > RC_GHOST_MAX * 8 || !RC_M3[g.car]) return null;
+  for (let i = 0; i < n; i++) if (typeof p[i] !== 'number' || !isFinite(p[i])) return null;
+  for (let i = 4; i < n; i += 4) if (p[i] < p[i - 4]) return null;
+  return { car: g.car, z: p[n - 3], p };
+}
+function rcGhostLoad(level) {
+  if (!(level in rcGhostBank)) {
+    let g = null;
+    try { g = rcGhostValid(JSON.parse(localStorage.getItem('raceGhost_' + level))); } catch {}
+    rcGhostBank[level] = g;
+  }
+  return rcGhostBank[level];
+}
+
+const rcRec = { prev: 'ready', on: false, p: [], every: RC_GHOST_EVERY, last: 0, lastT: 0, level: 'busy', car: '', ghost: null };
+
+function rcGhostPush() {
+  const R = rcRec, v = [RC.t, RC.z, RC.x, RC.yaw];
+  if (!v.every(isFinite)) return;
+  R.p.push(+v[0].toFixed(2), +v[1].toFixed(1), +v[2].toFixed(2), +v[3].toFixed(3));
+  R.last = RC.t;
+  if (R.p.length >= RC_GHOST_MAX * 4) {
+    const q = [];
+    for (let i = 0; i < R.p.length; i += 8) q.push(R.p[i], R.p[i + 1], R.p[i + 2], R.p[i + 3]);
+    R.p = q; R.every *= 2;
+  }
+}
+
+function rcGhostBegin() {
+  const R = rcRec;
+  R.on = true; R.p = []; R.every = RC_GHOST_EVERY; R.last = -9;
+  R.level = RC.level; R.car = RC.car.id;
+  R.ghost = rcGhostLoad(R.level);          // the one in the bank when you pulled out is the one you race
+}
+
+/* The run ended in a crash. rcCrash has already moved the best distance, so a
+   run that equals it is the new best; it also has to beat the ghost it was
+   racing, in case the best was set before ghosts existed. */
+function rcGhostEnd() {
+  const R = rcRec;
+  R.on = false;
+  rcGhostPush();
+  if (RC.z < rcBest - 0.01 || RC.z < 100 || R.p.length < 16 || (R.ghost && RC.z <= R.ghost.z)) return;
+  const g = { car: R.car, z: R.p[R.p.length - 3], p: R.p };
+  rcGhostBank[R.level] = g;
+  try { localStorage.setItem('raceGhost_' + R.level, JSON.stringify({ car: g.car, z: g.z, p: g.p })); } catch {}
+}
+
+function rcGhostStep(dt) {
+  const R = rcRec, st = RC.state;
+  if (st === 'run') {
+    // a new run: coming from anything but a run, or the clock having gone back
+    if (R.prev !== 'run' || RC.t < R.lastT) rcGhostBegin();
+    R.lastT = RC.t;
+    if (R.on && RC.t - R.last >= R.every) rcGhostPush();
+  } else if (st === 'crash') {
+    if (R.on) rcGhostEnd();
+  } else R.on = false;                     // reset or abandoned: nothing worth keeping
+  R.prev = st;
+}
+
+/* Where the ghost is at this moment of the run: the trace read at the run's
+   own clock, so it is the same stretch of road at the same second that you
+   drove it. After its last sample it stays where it ended for a moment, then
+   goes. The same object is reused every frame. */
+const rcGhostNow = { z: 0, x: 0, yaw: 0, fade: 1, car: '' };
+function rcGhostPose() {
+  const R = rcRec, g = R.ghost, t = RC.t;
+  if (!RC_VIEW.ghost || !g || RC.state === 'ready') return null;
+  const p = g.p, n = p.length / 4, end = p[p.length - 4], o = rcGhostNow;
+  if (t > end + 1.5) return null;
+  let lo = 0, hi = n - 1;
+  while (lo < hi - 1) { const m = (lo + hi) >> 1; if (p[m * 4] <= t) lo = m; else hi = m; }
+  const a = lo * 4, b = Math.min(n - 1, lo + 1) * 4;
+  const u = t >= end ? 1 : t <= p[0] ? 0 : rcClamp((t - p[a]) / (p[b] - p[a] || 1), 0, 1);
+  o.z = rcLerp(p[a + 1], p[b + 1], u); o.x = rcLerp(p[a + 2], p[b + 2], u); o.yaw = rcLerp(p[a + 3], p[b + 3], u);
+  o.fade = t > end ? 1 - (t - end) / 1.5 : 1;
+  o.car = g.car;
+  return o;
+}
+
+/* The body is the real one, rcCar3, seen through the same projection as any
+   car on the road. It is painted onto a small canvas of its own first, tinted
+   as a whole and then laid on the road at one translucence: setting the alpha
+   on the road itself lets every panel show through the one behind it and
+   turns the car into wire. No flame, no lamps, no light thrown on the road. */
+let rcGhostCv = null, rcGhostCx = null;
+function rcGhostDraw(c, proj, atZ, camZ, P) {
+  const o = rcGhostPose();
+  if (!o) return;
+  const m = RC_M3[o.car], dz = o.z - camZ, dzp = o.z - RC.z, dxp = o.x - RC.x;
+  if (!m || dz < 3 || dz > 650 || (Math.abs(dzp) < 4.5 && Math.abs(dxp) < 1.9)) return;
+  // fades in as it comes alongside, rather than blinking on and off at your door
+  const near = Math.abs(dxp) < 1.9 ? rcClamp((Math.abs(dzp) - 4.5) / 12, 0, 1) : 1;
+  const alpha = (0.42 + 0.14 * P.dark) * near * rcClamp(o.fade, 0, 1);
+  if (alpha < 0.02) return;
+  const base = RC_CARS.find(k => k.id === o.car) || RC_CARS[0];
+  const car = { id: o.car, paint: base.paint, trim: base.trim, stage: null };
+  const lx = o.x, o0 = atZ(o.z), sl = (atZ(o.z + 4) - o0) / 4;
+  const head = rcClamp(o.yaw * RC_YAW_SHOW, -0.45, 0.45), cH = Math.cos(head), sH = Math.sin(head);
+  const V = { ox: 0, oy: 0, pt: (x, y, z) => {
+    const X = lx + x * cH + z * sH, Zd = dz + z * cH - x * sH;
+    const q = proj(X, Zd, o0 + sl * (Zd - dz));
+    return { x: q.x - V.ox, y: q.y - y * q.s - V.oy, s: q.s };
+  } };
+  const cl = RC.camX - (lx + o0 - sl * dz);
+  V.cam = [cl * cH + dz * sH, rcCamH(), cl * sH - dz * cH];
+  // where it lands on screen, to size the canvas it is painted on
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const sx of [-m.w, m.w]) for (const y of [0, m.roof + 0.3]) for (const z of [0, m.len]) {
+    const q = V.pt(sx, y, z);
+    if (q.x < x0) x0 = q.x;
+    if (q.x > x1) x1 = q.x;
+    if (q.y < y0) y0 = q.y;
+    if (q.y > y1) y1 = q.y;
+  }
+  x0 = Math.floor(x0) - 4; y0 = Math.floor(y0) - 4;
+  const bw = Math.ceil(x1 - x0) + 4, bh = Math.ceil(y1 - y0) + 4;
+  if (bw > rcW * 1.6 || bh > rcH * 1.6 || x1 < 0 || x0 > rcW || y1 < 0 || y0 > rcH) return;
+  if (!rcGhostCv) { rcGhostCv = document.createElement('canvas'); rcGhostCx = rcGhostCv.getContext('2d'); }
+  const g = rcGhostCx, pw = Math.ceil(bw * rcDpr), ph = Math.ceil(bh * rcDpr);
+  if (rcGhostCv.width < pw) rcGhostCv.width = pw;
+  if (rcGhostCv.height < ph) rcGhostCv.height = ph;
+  V.ox = x0; V.oy = y0;
+  g.setTransform(rcDpr, 0, 0, rcDpr, 0, 0);
+  g.clearRect(0, 0, bw, bh);
+  rcCar3(g, car, V, P, false, 0);
+  g.globalCompositeOperation = 'source-atop';
+  g.fillStyle = 'rgba(120,190,255,0.62)';
+  g.fillRect(0, 0, bw, bh);
+  g.globalCompositeOperation = 'source-over';
+  c.globalAlpha = alpha;
+  c.drawImage(rcGhostCv, 0, 0, pw, ph, x0, y0, bw, bh);
+  c.globalAlpha = 1;
+}
+
+/* ---- the mirror ----
+   A strip at the top centre, under the police panel, looking straight back
+   from your own position. It is its own little projection, not a second
+   render of the world: distance behind you d gives a scale F/d, the road is
+   the ground under it and the cars are boxes seen from the front, which is
+   all that fits in a few hundred pixels. Left and right are as in a real
+   mirror, your right on its right. The bend behind you is integrated the
+   same way rcDraw does it ahead, from the same curvature, so a curve you
+   have just driven shows as one. */
+const RC_MD = [3, 5, 8, 12, 18, 26, 38, 55, 80, 115, 160, 220, 300, 400];
+const rcMdOff = new Float64Array(RC_MD.length);
+let rcMirrorSky = null, rcMirrorSkyKey = '';
+
+function rcMirrorCar(c, sh, x, y, s, paint, P, o) {
+  const bw = sh.w * s, bh = sh.h * s, night = rcIsNight(P);
+  const box = rcHeavy(o.shape) || o.shape === 'van' || o.shape === 'suv' || o.shape === 'pickup';
+  const body = o.ghost ? '#8fc6ff' : rcMix(paint, 0, 0.42 * P.dark);
+  c.globalAlpha = o.ghost ? 0.5 : 1;
+  const low = box ? bh * 0.84 : bh * 0.62;
+  c.fillStyle = 'rgba(0,0,0,.35)';
+  c.fillRect(x - bw / 2, y - bh * 0.04, bw, Math.max(1, bh * 0.07));
+  c.fillStyle = body; c.fillRect(x - bw / 2, y - low, bw, low);
+  const glass = o.ghost ? '#dff0ff' : night ? '#0a0e14' : '#2a3946';
+  if (!box) {                                     // the cabin, narrower, with the windscreen in it
+    const cw = bw * Math.min(0.9, sh.roofW + 0.2), ch = bh * 0.40;
+    c.fillRect(x - cw / 2, y - low - ch, cw, ch);
+    c.fillStyle = glass;
+    c.fillRect(x - cw / 2 + bw * 0.04, y - low - ch * 0.88, cw - bw * 0.08, ch * 0.72);
+  } else {
+    c.fillStyle = glass;
+    c.fillRect(x - bw * 0.40, y - low * 0.97, bw * 0.80, low * (rcHeavy(o.shape) ? 0.26 : 0.34));
+  }
+  c.fillStyle = 'rgba(0,0,0,.55)';
+  c.fillRect(x - bw * 0.46, y - bh * 0.17, bw * 0.17, bh * 0.17);
+  c.fillRect(x + bw * 0.29, y - bh * 0.17, bw * 0.17, bh * 0.17);
+  const lw = Math.max(1, bw * 0.15), lh = Math.max(1, bh * 0.07), ly = y - bh * 0.30;
+  c.fillStyle = night ? '#fff4cf' : '#e6e3d6';
+  c.fillRect(x - bw * 0.40, ly, lw, lh); c.fillRect(x + bw * 0.40 - lw, ly, lw, lh);
+  if (night && !o.ghost) {                        // lit lamps carry further than the car does
+    c.globalAlpha = 0.28; c.fillStyle = '#fff4cf';
+    c.fillRect(x - bw * 0.40 - lw, ly - lh, lw * 3, lh * 3);
+    c.fillRect(x + bw * 0.40 - lw * 2, ly - lh, lw * 3, lh * 3);
+  }
+  c.globalAlpha = 1;
+}
+
+function rcMirrorDraw(c, w, h, P) {
+  if (!RC_VIEW.mirror) return;
+  const k = rcClamp(Math.min(w / 640, h / 380), 0.8, 1.9), pad = Math.round(11 * k);
+  const mw = Math.round(rcClamp(w * 0.30, 104, 340)), mh = Math.round(mw * 0.34);
+  // under the police panel, which owns the very top and is 30 units tall
+  const mx = Math.round((w - mw) / 2), my = Math.round(pad + 34 * k);
+  const hy = mh * 0.40, F = mw * 0.9, camH = 1.5, cx = mw / 2;
+  const yaw = RC.yaw || 0, night = rcIsNight(P), beat = Math.floor(RC.t * 5.5) % 2;
+
+  // the bend behind, as far back as it is drawn
+  let zAt = RC.z, off = 0, slope = 0, prev = 0;
+  for (let i = 0; i < RC_MD.length; i++) {
+    const ds = -(RC_MD[i] - prev), kk = rcCurve(zAt + ds / 2);
+    off += slope * ds + 0.5 * kk * ds * ds;
+    slope += kk * ds;
+    zAt += ds; prev = RC_MD[i]; rcMdOff[i] = off;
+  }
+  const offAt = d => {
+    let i = 1;
+    while (i < RC_MD.length - 1 && RC_MD[i] < d) i++;
+    return rcLerp(rcMdOff[i - 1], rcMdOff[i], rcClamp((d - RC_MD[i - 1]) / (RC_MD[i] - RC_MD[i - 1]), 0, 1));
+  };
+  const sx = (X, d) => cx + ((X + offAt(d) - RC.x) / d + yaw) * F;
+  const gy = d => hy + camH * F / d;
+
+  c.save();
+  c.translate(mx, my);
+  c.beginPath(); c.roundRect(0, 0, mw, mh, 5 * k); c.clip();
+  const key = mw + P.sky[0] + P.sky[1];
+  if (key !== rcMirrorSkyKey) {
+    rcMirrorSkyKey = key;
+    rcMirrorSky = c.createLinearGradient(0, 0, 0, hy);
+    rcMirrorSky.addColorStop(0, P.sky[0]); rcMirrorSky.addColorStop(1, P.sky[1]);
+  }
+  c.fillStyle = rcMirrorSky; c.fillRect(0, 0, mw, hy + 1);
+  c.fillStyle = P.sand[0]; c.fillRect(0, hy, mw, mh - hy);
+  c.fillStyle = P.haze; c.globalAlpha = 0.5; c.fillRect(0, hy - 2, mw, 3); c.globalAlpha = 1;
+
+  // the tarmac, from the nearest few metres out to the haze
+  const n = RC_MD.length;
+  c.fillStyle = P.road[0];
+  c.beginPath();
+  for (let i = 0; i < n; i++) c.lineTo(sx(0, RC_MD[i]), gy(RC_MD[i]));
+  for (let i = n - 1; i >= 0; i--) c.lineTo(sx(rcWidth(RC.z - RC_MD[i]), RC_MD[i]), gy(RC_MD[i]));
+  c.closePath(); c.fill();
+  c.strokeStyle = P.edge; c.lineWidth = Math.max(1, mw / 260);
+  for (let right = 0; right < 2; right++) {
+    c.beginPath();
+    for (let i = 0; i < n; i++) c.lineTo(sx(right ? rcWidth(RC.z - RC_MD[i]) : 0, RC_MD[i]), gy(RC_MD[i]));
+    c.stroke();
+  }
+  // lane dashes, twelve metres apart and fixed to the road, so they stream towards you
+  c.strokeStyle = P.dash;
+  for (let pass = 0; pass < 2; pass++) {
+    c.lineWidth = pass ? Math.max(1, mw / 200) : Math.max(0.6, mw / 400);
+    c.beginPath();
+    for (let zd = Math.floor((RC.z - 4) / 12) * 12; ; zd -= 12) {
+      const d = RC.z - zd;
+      if (d > 230) break;
+      if (d < 3 || (d < 45) !== !!pass) continue;
+      const lanes = Math.floor(rcLanes(zd));
+      for (let i = 1; i < lanes; i++) {
+        c.moveTo(sx(i * RC_LANE, d), gy(d));
+        c.lineTo(sx(i * RC_LANE, d + 4), gy(d + 4));
+      }
+    }
+    c.stroke();
+  }
+
+  // what is behind, furthest first. A box seen from the front is all they get.
+  const list = [];
+  for (const t of RC.cars) {
+    const sh = RC_SHAPES[t.shape];
+    if (!sh) continue;
+    const d = RC.z - t.z - sh.len;
+    if (d > 1 && d < 380) list.push([d, t]);
+  }
+  list.sort((a, b) => b[0] - a[0]);
+  let edge = 0;                                 // a police car out past the side of the glass
+  for (const [d, t] of list) {
+    const sh = RC_SHAPES[t.shape];
+    const X = (t.x !== undefined ? t.x : rcLaneX(t.lane)) + (t.weave ? Math.sin(t.weave) * 0.32 : 0);
+    const s = F / d, x = sx(X, d), y = gy(d);
+    if (t.cop && !t.parked) { if (x < 0) edge = -1; else if (x > mw) edge = 1; }
+    if (x + sh.w * s < 0 || x - sh.w * s > mw) continue;
+    rcMirrorCar(c, sh, x, y, s, t.cop ? '#eef1f4' : t.paint || '#888888', P, { shape: t.shape });
+    if (t.cop && !t.parked) {                   // the bar, blue then red, and it is the point of the mirror
+      const r = Math.max(3.5, s * 1.3), by = y - sh.h * s * 1.02;
+      for (const [dx, col, lit] of [[-1, '59,120,255', beat === 0], [1, '255,59,59', beat === 1]]) {
+        const bx = x + dx * sh.w * s * 0.2;
+        c.fillStyle = 'rgba(' + col + ',' + (lit ? 0.95 : 0.35) + ')';
+        c.fillRect(bx - Math.max(1.5, sh.w * s * 0.17), by - Math.max(1, s * 0.08), Math.max(3, sh.w * s * 0.34), Math.max(2, s * 0.16));
+        if (lit) {
+          c.fillStyle = 'rgba(' + col + ',.35)'; c.beginPath(); c.arc(bx, by, r, 0, 7); c.fill();
+          c.fillStyle = 'rgba(' + col + ',.18)'; c.beginPath(); c.arc(bx, by, r * 2, 0, 7); c.fill();
+        }
+      }
+    }
+  }
+  const gp = rcGhostPose();
+  if (gp && gp.fade > 0) {
+    const gd = RC.z - gp.z - 4.5;
+    const x = sx(gp.x, gd);
+    if (gd > 1 && gd < 380 && x > -20 && x < mw + 20) rcMirrorCar(c, RC_SHAPES.coupe, x, gy(gd), F / gd, '#8fc6ff', P, { shape: 'coupe', ghost: true });
+  }
+  if (edge) {                                   // out past the edge of the glass: say which side
+    c.fillStyle = beat ? 'rgba(255,59,59,.85)' : 'rgba(59,120,255,.85)';
+    c.fillRect(edge < 0 ? 0 : mw - 3 * k, 0, 3 * k, mh);
+  }
+  if (RC.cop && !RC.cop.parked && RC.z > RC.cop.z && RC.z - RC.cop.z < 90) {
+    c.fillStyle = (beat ? 'rgba(255,60,60,' : 'rgba(60,120,255,') + (0.16 * (1 - (RC.z - RC.cop.z) / 90)).toFixed(3) + ')';
+    c.fillRect(0, 0, mw, mh);
+  }
+  if (P.dark > 0.01) { c.fillStyle = 'rgba(0,0,0,' + (0.3 * P.dark).toFixed(3) + ')'; c.fillRect(0, 0, mw, mh); }
+  // the glass catches a little light across one corner
+  c.fillStyle = 'rgba(255,255,255,.07)';
+  c.beginPath(); c.moveTo(0, 0); c.lineTo(mw * 0.38, 0); c.lineTo(mw * 0.12, mh); c.lineTo(0, mh); c.closePath(); c.fill();
+  c.restore();
+  c.strokeStyle = 'rgba(12,14,17,.95)'; c.lineWidth = Math.max(2.5, 3 * k);
+  c.beginPath(); c.roundRect(mx, my, mw, mh, 5 * k); c.stroke();
+  c.strokeStyle = 'rgba(255,255,255,.28)'; c.lineWidth = 1;
+  c.beginPath(); c.roundRect(mx - 1.5 * k, my - 1.5 * k, mw + 3 * k, mh + 3 * k, 6 * k); c.stroke();
+}
 
 /* ---- the leaderboard ----
    A run that beats your personal best on its difficulty asks for a name, and
@@ -7215,6 +7545,20 @@ document.getElementById('rcClose').addEventListener('click', rcClose);
 document.getElementById('rcAgain').addEventListener('click', () => { rcReset(true); rcStart(); });
 rcModeBtn.addEventListener('click', () => rcSetMode(RC.mode === 'auto' ? 'manual' : 'auto'));
 document.getElementById('rcSound').addEventListener('click', () => rcSetSound(!rcSoundOn));
+
+/* The ghost and the mirror, each a button that says what it is doing, the way
+   the sound's does, and remembered the same way. */
+function rcViewSync() {
+  for (const [id, what, name] of [['rcGhost', 'ghost', 'Ghost'], ['rcMirror', 'mirror', 'Mirror']]) {
+    const b = document.getElementById(id);
+    if (!b) continue;
+    b.textContent = name + (RC_VIEW[what] ? ' on' : ' off');
+    b.setAttribute('aria-pressed', String(RC_VIEW[what]));
+  }
+}
+document.getElementById('rcGhost').addEventListener('click', () => { rcViewSet('ghost', !RC_VIEW.ghost); rcViewSync(); });
+document.getElementById('rcMirror').addEventListener('click', () => { rcViewSet('mirror', !RC_VIEW.mirror); rcViewSync(); });
+rcViewSync();
 
 const rcLevelEl = document.getElementById('rcLevel');
 rcLevelEl.addEventListener('change', () => {
