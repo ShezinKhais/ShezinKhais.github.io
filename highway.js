@@ -2481,6 +2481,13 @@ function rcSetSound(on) {
    same way, each 0 to 1: rain is how hard it is falling, cloud how overcast
    it is, and wet how much water is on the road, which is also the grip. */
 const rcIsNight = P => !!(P && P.night);
+
+/* Paint seen in failing light. It was darkened by a fixed amount the moment
+   night switched on, so with the light changing over a run every car on the
+   road, yours included, went from lit to grey in a single frame at dusk. It
+   darkens with how dark it is instead, and is exactly what it was at full
+   day and at full night. */
+const rcDusk = (hex, P, by = 0.42) => (P && P.dark ? rcMix(hex, 0, by * P.dark) : hex);
 const RC_DAY = {
   night: false, dark: 0, rain: 0, cloud: 0, wet: 0,
   sky: ['#7fb0db', '#cfdce8'], glow: '#e4ecf2', haze: '#cfdce8',
@@ -4002,7 +4009,7 @@ function rcDraw() {
     }
     const shp = t.shape === 'semi' ? 'truck' : t.tuner ? (RC_CARS.find(k => k.id === t.tuner) || {}).shape || 'coupe' : t.shape;
     const m = RC_SHAPES[shp];
-    const paint = rcIsNight(P) ? rcMix(t.paint, 0, 0.42) : t.paint;
+    const paint = rcDusk(t.paint, P);
     rcVolume(c, RC_PROF[shp], m.w, m.h, m.len, d => proj(lx + head * d, t.z - camZ + d, o0 + sl * d), paint, P, vx);
     rcBarDark = !!t.parked;
     rcSprite(c, shp, p.x, p.y, p.s, t.paint, P, t.brake > 0, false, null,
@@ -4568,7 +4575,7 @@ function rcSprite(c, shape, x, ground, s, paint, P, braking, mine, trim, lamp) {
   const m = RC_SHAPES[shape];
   if (m.w * s < 1.2) return;
   const model = RC_MODELS[shape] || RC_MODELS.sedan;
-  if (rcIsNight(P)) paint = rcMix(paint, 0, 0.42);
+  paint = rcDusk(paint, P);
   c.save();
   c.translate(x, ground); c.scale(s, s);
   c.globalAlpha = 0.30; c.fillStyle = '#000';
@@ -5588,7 +5595,7 @@ function rcHero(c, car, x, ground, s, P, braking, flame) {
   const f = RC_HERO[car.id];
   // paint is darker after dark, or a white car at night is a white car in
   // daylight with the road behind it changed
-  if (rcIsNight(P)) car = Object.assign({}, car, { paint: rcMix(car.paint, 0, 0.42) });
+  if (P && P.dark) car = Object.assign({}, car, { paint: rcDusk(car.paint, P) });
   c.save();
   c.translate(x, ground); c.scale(s, s);
   c.globalAlpha = 0.30; c.fillStyle = '#000';
@@ -5797,7 +5804,7 @@ function rcCar3(c, car, V, P, braking, flame) {
   if (!m.st) { m.tr0 = m.tr0 || m.tr; m.tr = m.tr0 * 1.08; m.st = rc3Build(m); }
   const st = m.st;
   const night = rcIsNight(P), cam = V.cam;
-  const paint = night ? rcMix(car.paint, 0, 0.42) : car.paint;
+  const paint = rcDusk(car.paint, P);
   const cols = {
     body: paint, lower: rcMix(paint, 0, 0.14), roof: m.roofCol || paint,
     glass: night ? '#0a0e14' : '#22303c', interior: '#0c0e11', dark: '#14161a',
@@ -7220,7 +7227,7 @@ RC_M3.t_police = Object.assign({}, RC_M3.t_sedan, {
    lamp, a can on the right, and the rider tucked over the tank in a helmet. */
 function rcBike3(c, t, V, P) {
   const night = rcIsNight(P), cam = V.cam, faces = [];
-  const paint = night ? rcMix(t.paint, 0, 0.42) : t.paint, rider = night ? rcMix(t.rider, 0, 0.3) : t.rider;
+  const paint = rcDusk(t.paint, P), rider = rcDusk(t.rider, P, 0.3);
   const face = (pts, col, n) => {
     const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length, cy = pts.reduce((a, p) => a + p[1], 0) / pts.length, cz = pts.reduce((a, p) => a + p[2], 0) / pts.length;
     if (n && n[0] * (cam[0] - cx) + n[1] * (cam[1] - cy) + n[2] * (cam[2] - cz) <= 0) return;
@@ -7317,7 +7324,7 @@ function rcThumb(cv, car) {
   const sc = Math.min(70 / (x1 - x0), 37 / (y1 - y0)), ox = 38 - (x0 + x1) / 2 * sc, oy = 21 - (y0 + y1) / 2 * sc;
   const V = { pt: (x, y, z) => { const r = raw(x, y, z); return { x: ox + r[0] * sc, y: oy + r[1] * sc, s: sc * r[2] }; },
     cam: [-D * sn, camY, -D * cs + mid], still: true };   // still: active wings shown at rest
-  rcCar3(c, car, V, rcNight() ? RC_NIGHT : RC_DAY, false, 0);
+  rcCar3(c, car, V, rcPalette(), false, 0);
 }
 
 function rcHud(c, w, h, P) {
