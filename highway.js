@@ -2469,18 +2469,20 @@ function rcSetSound(on) {
 /* ---- the highway: drawing ----
    Painter's algorithm from the horizon forwards: the road is a strip of quads
    between projected edge points, and everything standing on it is drawn after
-   the tarmac, furthest first. The palette follows the page, so a dark page is
-   a night drive with the tail lights lit and a light one is the middle of
-   the afternoon. */
+   the tarmac, furthest first. The light changes as you drive: a light page
+   opens at noon and a dark one at midnight, and the sun goes down or comes up
+   a couple of minutes in. */
 /* Whether a palette is the night one. It used to be asked as P === RC_NIGHT,
    which stops having an answer once a palette can sit partway between the
    two, so the palettes now say what they are: night is the on or off
    question (are the lamps lit, is the paint dimmed), and dark is how far
    towards night the light has gone, from 0 at noon to 1 at midnight, for
-   anything that should fade rather than switch. */
+   anything that should fade rather than switch. The weather is carried the
+   same way, each 0 to 1: rain is how hard it is falling, cloud how overcast
+   it is, and wet how much water is on the road, which is also the grip. */
 const rcIsNight = P => !!(P && P.night);
 const RC_DAY = {
-  night: false, dark: 0,
+  night: false, dark: 0, rain: 0, cloud: 0, wet: 0,
   sky: ['#7fb0db', '#cfdce8'], glow: '#e4ecf2', haze: '#cfdce8',
   sand: ['#d9cfb6', '#d3c8ad'], dune: '#c7bda4',
   road: ['#5b6066', '#565b61'], edge: '#eef0f2', dash: '#eef0f2',
@@ -2488,7 +2490,7 @@ const RC_DAY = {
   verge: '#c6ba9b', joint: 'rgba(0,0,0,.10)', rail: ['#c3c8ce', '#8e949b'], post: '#6f757c', refl: '#e8eaec'
 };
 const RC_NIGHT = {
-  night: true, dark: 1,
+  night: true, dark: 1, rain: 0, cloud: 0, wet: 0,
   sky: ['#0a1020', '#3b2b4e'], glow: '#c4623a', haze: '#4a3340',
   sand: ['#141a20', '#11161c'], dune: '#182029',
   road: ['#23282f', '#1f242b'], edge: '#9aa3ad', dash: '#8b949e',
@@ -2496,18 +2498,426 @@ const RC_NIGHT = {
   verge: '#0d1116', joint: 'rgba(0,0,0,.22)', rail: ['#3a414a', '#262b32'], post: '#20252b', refl: '#ffb347'
 };
 
-/* The palette this frame is drawn with. The time of day follows the page's own
-   theme: dark is night. Kept as a function of its own so that light which
-   changes over a run can be worked out in one place. */
-function rcPalette() { return rcNight() ? RC_NIGHT : RC_DAY; }
+/* ---- the time of day ----
+   A whole day is eight minutes of driving. Runs end in a crash every minute or
+   three, so anything slower and a light page would never see the sun go
+   down; anything faster and dusk is over before anyone has noticed it is
+   coming. At this rate an hour is twenty seconds, the sunset takes a little
+   over a minute from the first gold to full dark, and the sky changes about
+   as fast as a minute hand: visibly, but never while you are looking at it.
+
+   The clock runs on driving, not on the wall: it adds up the time of every
+   run, stands still on the start and crash screens, and carries on from one
+   run to the next rather than going back to noon each time you hit something.
+   It starts from the page's theme when the game is first drawn, and again if
+   the theme is changed. */
+const RC_DAYLEN = 480;                   // seconds of driving to a full day
+/* How dark it has to be before the lamps go on: about twenty to seven, with
+   the sun just gone and the sky still orange along the bottom. Everything
+   that asks rcIsNight switches here together, the tail lights, the street
+   lamps and the dimmed paint, which is when drivers put their lights on. */
+const RC_DUSK = 0.5;
+
+let rcClk = 0, rcClkT = 0, rcClkTheme = null, rcClkAt = 0;
+function rcClock() {
+  const t = RC.t || 0;
+  if (t > rcClkT) rcClk += t - rcClkT;  // a reset takes RC.t back to 0, which is not time going backwards
+  rcClkT = t;
+  return rcClk;
+}
+function rcHour() {
+  const night = rcNight();
+  if (night !== rcClkTheme) { rcClkTheme = night; rcClkAt = rcClock(); }
+  return ((night ? 0 : 12) + (rcClock() - rcClkAt) * 24 / RC_DAYLEN) % 24;
+}
+
+/* The light through the day, by the hour: how dark it is and the colours that
+   are not simply a blend of day and night. A sunset is not halfway between
+   blue and black, it is orange under violet, so dusk and dawn carry skies of
+   their own; anything a key leaves out is day and night mixed by how dark it
+   is. Noon and midnight are the old day and night palettes exactly, and so is
+   everything from eight to four, and from half past nine to half past three. */
+const RC_LIGHT = [
+  [0, 1], [3.5, 1],
+  [4.75, 0.85, { sky: ['#101a36', '#3a3f6a'], glow: '#7a5a7a', haze: '#3f3a55' }],         // the blue hour
+  [5.75, 0.55, { sky: ['#2d4a7c', '#b08aa0'], glow: '#f2a27a', haze: '#a07a85' }],         // dawn, pink
+  [6.75, 0.22, { sky: ['#5f8fc4', '#e3c9b4'], glow: '#f6d2a6', haze: '#d8c9bb' }],
+  [8, 0], [16, 0],
+  [17.25, 0.08, { sky: ['#6c9dcf', '#e6d2ad'], glow: '#f4cf8e', haze: '#e0cfae' }],       // the gold
+  [18.25, 0.35, { sky: ['#3f5f92', '#d8946a'], glow: '#ff8f4a', haze: '#c98f72',           // sunset
+    sand: ['#9a8670', '#93806a'], verge: '#8d7c62' }],
+  [19.25, 0.68, { sky: ['#1a2547', '#6a4266'], glow: '#e2683e', haze: '#71485a' }],       // dusk
+  [20.5, 1], [24, 1]
+];
+
+/* Colours are blended as numbers: a hex or rgba string becomes [r, g, b, a],
+   and a list of them a list of those, so one blend serves every field. */
+const rcCol = s => s[0] === '#'
+  ? [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16), 1]
+  : s.match(/[\d.]+/g).map(Number).concat([1]).slice(0, 4);
+const rcPalIn = v => Array.isArray(v) ? v.map(rcPalIn) : typeof v === 'string' ? rcCol(v) : v;
+const rcPalMix = (a, b, t) => typeof a === 'number' ? a + (b - a) * t
+  : Array.isArray(a) ? a.map((x, i) => rcPalMix(x, b[i], t)) : a;
+function rcPalOut(v) {
+  if (!Array.isArray(v)) return v;
+  if (typeof v[0] !== 'number') return v.map(rcPalOut);
+  const [r, g, b] = v.map(x => rcClamp(Math.round(x), 0, 255));
+  return v[3] >= 1 ? '#' + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)
+    : 'rgba(' + r + ',' + g + ',' + b + ',' + +v[3].toFixed(3) + ')';
+}
+const RC_DAY_N = {}, RC_NIGHT_N = {};
+for (const k in RC_DAY) { RC_DAY_N[k] = rcPalIn(RC_DAY[k]); RC_NIGHT_N[k] = rcPalIn(RC_NIGHT[k]); }
+const RC_LIGHT_N = RC_LIGHT.map(([hr, dark, over]) => {
+  const p = {};
+  for (const k in RC_DAY_N) p[k] = over && over[k] ? rcPalIn(over[k]) : rcPalMix(RC_DAY_N[k], RC_NIGHT_N[k], dark);
+  p.dark = dark;
+  return [hr, p];
+});
+
+/* ---- the weather ----
+   Rain comes and goes on the same clock as the light. The first shower is
+   fifty-five seconds in, so a first drive sees one, and after that every two
+   and a half minutes has an even chance of a shower of between thirty-five
+   seconds and a minute and a half, light or heavy: wet about a fifth of the
+   time. Worked out from the clock with rcHash, not Math.random, so it uses
+   none of the random numbers the traffic is seeded from.
+
+   Rain is what is falling, wet is what is on the road. The rain builds over
+   twelve seconds, and the road starts to go wet four seconds after it starts,
+   taking twenty to get there, so the rain is on the screen before the grip
+   goes; it dries for most of a minute after the rain stops. Grip follows wet,
+   and so does everything that shows the road is wet, so what you see is the
+   grip you have. */
+const RC_WXSLOT = 150;
+function rcSpell(k) {                   // [start, end, how hard], or nothing
+  if (k < 0) return null;
+  if (k === 0) return [55, 105, 0.8];
+  if (rcHash(k * 13.7 + 17) < 0.5) return null;
+  const s = k * RC_WXSLOT + 10 + rcHash(k * 13.7 + 4) * 40;
+  return [s, s + 35 + rcHash(k * 13.7 + 5) * 60, 0.45 + rcHash(k * 13.7 + 6) * 0.55];
+}
+function rcRainAt(t) {
+  const q = rcSpell(Math.floor(t / RC_WXSLOT));
+  if (!q || t < q[0] || t > q[1]) return 0;
+  return q[2] * rcSmooth(Math.min(1, (t - q[0]) / 12, (q[1] - t) / 12));
+}
+function rcWetAt(t) {
+  let wet = 0;
+  for (const k of [0, -1]) {
+    const q = rcSpell(Math.floor(t / RC_WXSLOT) + k);
+    if (!q || t < q[0]) continue;
+    const up = rcSmooth(rcClamp((t - q[0] - 4) / 20, 0, 1));
+    const dry = t < q[1] ? 1 : rcSmooth(rcClamp(1 - (t - q[1]) / 50, 0, 1));
+    wet = Math.max(wet, q[2] * up * dry);
+  }
+  return wet;
+}
+/* A wet road has three quarters of the grip of a dry one at the heaviest. At
+   0.7 the two fastest cars already cannot hold the tightest bend on the road
+   flat out, and overheated tyres can take a fifth off on top of this, so the
+   rain stops a little short of that. Most showers are lighter than the
+   heaviest and cost less. Tunnels are dry. */
+RC_GRIP.push(() => 1 - 0.25 * rcWetAt(rcClock()) * (1 - rcInTunnel(RC.z)));
+
+/* The palette this frame is drawn with. Worked out again only when the light
+   has moved a game minute, a third of a second of driving, which is finer
+   than any step a colour can show, or the weather has moved a sixty-fourth. */
+let rcPalKey = '', rcPalWas = RC_DAY;
+function rcPalette() {
+  const hr = rcHour(), clk = rcClock();
+  const rain = rcRainAt(clk), wet = rcWetAt(clk) * (1 - rcInTunnel(RC.z));
+  const cloud = Math.max(rain, wet * 0.6);
+  const key = Math.round(hr * 60) + '|' + Math.round(cloud * 64) + '|' + Math.round(wet * 64) + '|' + Math.round(rain * 64);
+  if (key === rcPalKey) return rcPalWas;
+  rcPalKey = key;
+  let i = 0;
+  while (i < RC_LIGHT_N.length - 2 && RC_LIGHT_N[i + 1][0] <= hr) i++;
+  const [h0, a] = RC_LIGHT_N[i], [h1, b] = RC_LIGHT_N[i + 1];
+  const f = rcClamp((hr - h0) / (h1 - h0), 0, 1);
+  const dark = rcLerp(a.dark, b.dark, f);
+  // the old palettes themselves wherever the light is at either end of the day and it is dry
+  const dry = cloud < 0.004 && wet < 0.004;
+  if (dry && dark <= 0) return (rcPalWas = RC_DAY);
+  if (dry && dark >= 1) return (rcPalWas = RC_NIGHT);
+  const N = {};
+  for (const k in a) N[k] = rcPalMix(a[k], b[k], f);
+  if (!dry) {
+    /* Overcast: the sky goes to a grey that is lighter by day and nearly
+       black at night, keeping a little of the orange the city puts on the
+       cloud. Wet: the tarmac goes much darker, and the ground and the
+       paint a little. */
+    const grey = (d, n) => rcPalMix(d, n, dark);
+    const to = (k, col, t) => { N[k] = Array.isArray(N[k][0]) ? N[k].map(x => rcPalMix(x, col, t)) : rcPalMix(N[k], col, t); };
+    N.sky = [rcPalMix(N.sky[0], grey([132, 141, 150, 1], [16, 19, 26, 1]), 0.8 * cloud),
+      rcPalMix(N.sky[1], grey([170, 177, 184, 1], [36, 33, 40, 1]), 0.8 * cloud)];
+    to('glow', grey([192, 197, 202, 1], [84, 58, 52, 1]), 0.65 * cloud);
+    to('haze', grey([166, 173, 180, 1], [44, 40, 47, 1]), 0.7 * cloud);
+    const black = [0, 0, 0, 1];
+    to('road', black, 0.34 * wet); to('rumble', black, 0.25 * wet);
+    to('sand', black, 0.16 * wet); to('dune', black, 0.16 * wet); to('verge', black, 0.18 * wet);
+    to('edge', black, 0.12 * wet); to('dash', black, 0.12 * wet);
+    to('rail', black, 0.10 * wet); to('post', black, 0.10 * wet);
+  }
+  const P = {};
+  for (const k in N) P[k] = rcPalOut(N[k]);
+  P.dark = dark;
+  P.night = dark >= RC_DUSK;
+  P.rain = rain; P.cloud = cloud; P.wet = wet;
+  return (rcPalWas = P);
+}
 
 /* Weather and atmosphere, drawn in two passes by rcDraw: under the traffic,
    for what lies on the road (a wet surface and what it reflects), and over
    everything but the HUD, for what is in the air (rain, spray, mist). Both
-   are given rcDraw's own projection so they land where the road is. Empty
-   while the weather is fair. */
-function rcAtmosUnder(c, w, h, horizon, P, proj, atZ, camZ) {}
-function rcAtmosOver(c, w, h, horizon, P, proj, atZ, camZ) {}
+   are given rcDraw's own projection so they land where the road is. Both do
+   nothing while the road is dry. */
+
+/* Soft shapes drawn once and stretched: a puff of spray or cloud, and a streak
+   of colour that runs downwards from its top, which is what a light looks
+   like reflected in a wet road. Stretching one small canvas costs a fraction
+   of building a gradient for every light on every frame. */
+const rcWxSprites = new Map();
+function rcWxSprite(kind) {
+  let cv = rcWxSprites.get(kind);
+  if (cv) return cv;
+  cv = document.createElement('canvas');
+  const c = cv.getContext('2d');
+  const blob = { shade: '40,44,52', puff: '228,233,238', puffR: '255,96,72' }[kind];
+  if (blob) {
+    cv.width = cv.height = 64;
+    const g = c.createRadialGradient(32, 32, 0, 32, 32, 32);
+    g.addColorStop(0, 'rgba(' + blob + ',1)'); g.addColorStop(0.45, 'rgba(' + blob + ',.55)');
+    g.addColorStop(1, 'rgba(' + blob + ',0)');
+    c.fillStyle = g; c.fillRect(0, 0, 64, 64);
+  } else {
+    const rgb = rcCol({ tail: '#ff3a24', lamp: '#ffc070', blue: '#3b78ff', red: '#ff3b3b' }[kind] || kind).slice(0, 3).join(',');
+    cv.width = 24; cv.height = 128;
+    const gx = c.createLinearGradient(0, 0, 24, 0);
+    gx.addColorStop(0, 'rgba(' + rgb + ',0)'); gx.addColorStop(0.5, 'rgba(' + rgb + ',1)'); gx.addColorStop(1, 'rgba(' + rgb + ',0)');
+    c.fillStyle = gx; c.fillRect(0, 0, 24, 128);
+    c.globalCompositeOperation = 'destination-in';
+    const gy = c.createLinearGradient(0, 0, 0, 128);
+    gy.addColorStop(0, 'rgba(0,0,0,0)'); gy.addColorStop(0.3, 'rgba(0,0,0,1)'); gy.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = gy; c.fillRect(0, 0, 24, 128);
+  }
+  rcWxSprites.set(kind, cv);
+  return cv;
+}
+
+/* The wet road. Water on tarmac is a poor mirror held nearly edge on, so it
+   shows the bright sky at the far end of the road and anything lit, smeared
+   into long streaks running towards you: the tail lights of everything ahead,
+   brake lights by day, and at night the street lamps, whose reflections land
+   as far below the road as the lamps stand above it. The tyre tracks in each
+   lane, where the water has been pushed aside, stay darker. A tunnel is dry,
+   so the wet road stops at its mouth and starts again past its far end. */
+function rcAtmosUnder(c, w, h, horizon, P, proj, atZ, camZ) {
+  const wet = rcWetAt(rcClock());
+  if (wet < 0.02) return;
+  const tun = rcTunnelAt(camZ + RC_CAMB);
+  let z0 = camZ + 1.5, z1 = camZ + RC_DRAW * RC_SEG - 10;
+  if (tun) { if (camZ < tun.s) z1 = Math.min(z1, tun.s); else if (camZ < tun.e) z0 = tun.e; }
+  if (z1 < z0 + 2) return;
+  const night = rcIsNight(P);
+
+  // the sky in the far road, fading out by twenty metres, nearer than which it is too faint to be worth the pixels
+  const glow = rcCol(P.glow), sky = rcCol(P.sky[1]);
+  const tint = 'rgba(' + glow.slice(0, 3).map((v, i) => Math.round((v + sky[i]) / 2)).join(',') + ',';
+  const zs = Math.max(z0, Math.min(z1 - 1, camZ + 20)), ys = proj(0, zs - camZ, 0).y;
+  const g = c.createLinearGradient(0, horizon, 0, Math.max(horizon + 1, ys));
+  g.addColorStop(0, tint + (0.55 * wet).toFixed(3) + ')');
+  g.addColorStop(0.45, tint + (0.22 * wet).toFixed(3) + ')');
+  g.addColorStop(1, tint + '0)');
+  c.fillStyle = g;
+  c.beginPath();
+  const right = [];
+  for (let i = 0; i <= 32; i++) {
+    const z = zs + (z1 - zs) * Math.pow(i / 32, 2.2), o = atZ(z);
+    const l = proj(-0.4, z - camZ, o);
+    c.lineTo(l.x, l.y);
+    right.push(proj(rcWidth(z) + 0.4, z - camZ, o));
+  }
+  for (let i = right.length - 1; i >= 0; i--) c.lineTo(right[i].x, right[i].y);
+  c.closePath(); c.fill();
+
+  // the tyre tracks, two to a lane, over the near stretch where they can be told apart
+  const zt = Math.min(z1, camZ + 160), lanes = Math.max(Math.ceil(rcLanes(z0)), Math.ceil(rcLanes(zt)));
+  c.fillStyle = 'rgba(0,0,0,' + (0.10 * wet).toFixed(3) + ')';
+  c.beginPath();
+  for (let k = 0; k < lanes; k++) {
+    for (const side of [-0.85, 0.85]) {
+      const near = [], far = [];
+      for (let i = 0; i <= 12; i++) {
+        const z = z0 + (zt - z0) * Math.pow(i / 12, 1.6), o = atZ(z);
+        const x = Math.min(rcLaneX(k) + side, rcWidth(z) - 0.3);
+        near.push(proj(x - 0.28, z - camZ, o)); far.push(proj(x + 0.28, z - camZ, o));
+      }
+      c.moveTo(near[0].x, near[0].y);
+      for (const p of near) c.lineTo(p.x, p.y);
+      for (let i = far.length - 1; i >= 0; i--) c.lineTo(far[i].x, far[i].y);
+      c.closePath();
+    }
+  }
+  c.fill();
+
+  // what is mirrored in it
+  const glints = [];
+  c.save();
+  for (const t of RC.cars) {
+    const d = t.z - camZ;
+    if (d < 3 || t.z < z0 || t.z > z1) continue;
+    const m = RC_SHAPES[t.shape] || RC_SHAPES.sedan;
+    const lx = t.x !== undefined ? t.x : rcLaneX(t.lane);
+    const p = proj(lx, d, atZ(t.z));
+    if (p.y > h + 10 || p.x < -w * 0.5 || p.x > w * 1.5) continue;
+    if (!night) {                               // by day, the car itself, darker and blurred
+      const sh = m.h * 1.7 * p.s;
+      c.globalAlpha = 0.45 * wet;
+      c.drawImage(rcWxSprite(rcMix(t.cop ? '#edf0f3' : t.paint, 0, 0.3)), p.x - m.w * 0.6 * p.s, p.y - 0.25 * sh, m.w * 1.2 * p.s, sh);
+    }
+    const lit = (night ? 0.55 : 0) + (t.brake > 0 ? 0.55 : 0);
+    if (lit > 0) {
+      const lh = Math.min(1.1, m.h * 0.55), sw = Math.max(3, 0.55 * p.s), sh = (lh * 2.6 + 2 * wet) * p.s;
+      for (const sx of t.shape === 'bike' ? [0] : [-1, 1]) glints.push('tail', p.x + sx * m.w * 0.36 * p.s, p.y - 0.2 * sh, sw, sh, lit * wet);
+    }
+    if (t.cop && !t.parked) {
+      const sh = 5.5 * p.s;
+      glints.push(Math.floor(RC.t * 5.5) % 2 ? 'red' : 'blue', p.x, p.y - 0.15 * sh, 1.4 * p.s, sh, 0.7 * wet);
+    }
+  }
+  if (night) {                                  // the street lamps, where rcDraw stands them
+    const base = Math.floor(camZ / RC_SEG);
+    for (let n = 0; n <= RC_DRAW; n++) {
+      if ((base + n) % 6) continue;
+      const z = (base + n) * RC_SEG;
+      if (z - camZ < 2 || z < z0) continue;
+      if (z > z1) break;
+      const p = proj(rcWidth(z) + 0.5, z - camZ, atZ(z));
+      if (p.s < 1.6) break;
+      glints.push('lamp', p.x, p.y + 3.6 * p.s, Math.max(3, 1.4 * p.s), 11.7 * p.s, 0.5 * wet);
+    }
+  }
+  c.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < glints.length; i += 6) {
+    const sw = glints[i + 3];
+    c.globalAlpha = Math.min(1, glints[i + 5]);
+    c.drawImage(rcWxSprite(glints[i]), glints[i + 1] - sw / 2, glints[i + 2], sw, glints[i + 4]);
+  }
+  c.restore();
+}
+
+/* The rain itself, as drops in the air in front of the camera rather than
+   lines on the screen: each one falls at nine and a half metres a second
+   while the car drives into it, and is drawn as the streak it makes in a
+   thirtieth of a second. Standing still that is a short line falling
+   straight down; at speed the drops come at you out of the vanishing point
+   and stretch as they pass, which is the whole sensation of driving fast in
+   the rain. Respawned from rcHash rather than Math.random, so the traffic's
+   random numbers are untouched. At night the drops are dim except where the
+   headlights catch them. */
+const RC_DROPS = 600;
+const rcDrops = new Float32Array(RC_DROPS * 3);       // x across, height, distance ahead, metres from the camera
+let rcDropN = 0, rcDropCam = null;
+function rcDrop(i, where) {                             // 0 anywhere, 1 at the far end, 2 at the top
+  const k = ++rcDropN;
+  rcDrops[i * 3] = (rcHash(k * 1.31 + 0.7) - 0.5) * 30;
+  rcDrops[i * 3 + 1] = where === 2 ? 9 : rcHash(k * 2.17 + 1.3) * 9;
+  rcDrops[i * 3 + 2] = where === 1 ? 42 + rcHash(k * 3.7 + 2.1) * 6 : 1.5 + rcHash(k * 3.7 + 2.1) * 46;
+}
+for (let i = 0; i < RC_DROPS; i++) rcDrop(i, 0);
+
+/* What is in the air: spray thrown up behind every car ahead and behind your
+   own, a mist that greys out the distance, and the rain. Spray follows the
+   water on the road rather than the rain, so it goes on for a while after the
+   rain has stopped, and it grows with the speed of the car throwing it. At
+   night it is dark except where the tail lights turn it red. */
+function rcAtmosOver(c, w, h, horizon, P, proj, atZ, camZ) {
+  const clk = rcClock(), out = 1 - rcInTunnel(camZ + RC_CAMB);
+  const rain = rcRainAt(clk) * out, wet = rcWetAt(clk) * out;
+  if (rain < 0.01) rcDropCam = null;
+  if (rain < 0.01 && wet < 0.03) return;
+  const night = rcIsNight(P), dark = P.dark || 0;
+  const tun = rcTunnelAt(camZ + RC_CAMB);
+
+  if (wet > 0.03) {
+    const lift = t => wet * rcClamp(((t.v || 0) - 8) / 25, 0, 1);
+    const throwing = RC.cars.filter(t => t.z - camZ > 3 && t.z - camZ < 90 && lift(t) > 0.02
+      && !(tun && t.z > tun.s - 2 && t.z < tun.e)).sort((p, q) => q.z - p.z);
+    const puff = rcWxSprite('puff'), red = rcWxSprite('puffR');
+    const tone = 1 - 0.55 * dark;               // spray is lit by the daylight
+    for (const t of throwing) {
+      const m = RC_SHAPES[t.shape] || RC_SHAPES.sedan, big = rcHeavy(t.shape) ? 1.5 : 1;
+      const sp = lift(t) * big, lx = t.x !== undefined ? t.x : rcLaneX(t.lane);
+      for (const sx of t.shape === 'bike' ? [0] : [-1, 1]) for (let j = 0; j < 3; j++) {
+        const back = (0.4 + j * 1.2) * big, d = t.z - back - camZ;
+        if (d < 1.6) continue;
+        const p = proj(lx + sx * m.w * (0.36 + 0.07 * j), d, atZ(t.z - back));
+        const r = (0.4 + 0.38 * j) * big * p.s * (1 + 0.1 * Math.sin(RC.t * 13 + j * 2.1 + t.z));
+        const ember = night && j === 0;
+        c.globalAlpha = Math.min(0.6, 0.30 * sp * (1 - 0.25 * j) * (ember ? 0.8 : tone));
+        c.drawImage(ember ? red : puff, p.x - r, p.y - (0.2 + 0.3 * j) * p.s - r * 0.6, 2 * r, 1.2 * r);
+      }
+    }
+    // and your own, off the back wheels, between you and the camera
+    const sp = RC.state === 'run' ? wet * rcClamp((RC.v - 8) / 25, 0, 1) : 0;
+    if (sp > 0.02) for (const sx of [-1, 1]) for (let j = 0; j < 3; j++) {
+      const back = 0.3 + j * 1.0;
+      const p = proj(RC.x + sx * 0.8 * (1 + 0.08 * j), RC_CAMB - back, atZ(RC.z - back));
+      const r = (0.35 + 0.3 * j) * p.s * (1 + 0.1 * Math.sin(RC.t * 13 + j * 2.1 + sx));
+      c.globalAlpha = Math.min(0.5, 0.16 * sp * (1 - 0.25 * j) * tone);
+      c.drawImage(puff, p.x - r, p.y - (0.15 + 0.2 * j) * p.s - r * 0.6, 2 * r, 1.2 * r);
+    }
+    c.globalAlpha = 1;
+  }
+  if (rain < 0.01) return;
+
+  /* The mist, thickest along the horizon, in the colour of the haze. It stops
+     a third of the way down the road, where it would be too thin to see:
+     painting the rest of a full screen every frame was most of what the
+     rain cost. */
+  const hz = 'rgba(' + rcCol(P.haze).slice(0, 3).join(',') + ',', mb = horizon + (h - horizon) * 0.35;
+  const g = c.createLinearGradient(0, 0, 0, mb);
+  g.addColorStop(0, hz + (0.10 * rain).toFixed(3) + ')');
+  g.addColorStop(rcClamp(horizon / mb, 0.05, 0.95), hz + (0.26 * rain).toFixed(3) + ')');
+  g.addColorStop(1, hz + '0)');
+  c.fillStyle = g; c.fillRect(0, 0, w, mb);
+
+  // the drops: more on a bigger screen, so the density looks the same
+  const dt = Math.min(0.05, RC.dt || 1 / 60), v = RC.state === 'run' ? RC.v : 0;
+  const n = Math.min(RC_DROPS, Math.round(rain * 380 * rcClamp(w * h / 375000, 0.45, 1.4)));
+  const a = proj(RC.camX, 10, 0), F = a.s * 10, camH = rcCamH(), y0 = a.y - camH * a.s, vx = a.x;
+  const shift = rcDropCam === null ? 0 : RC.camX - rcDropCam;
+  rcDropCam = RC.camX;
+  const tau = 1 / 30, fall = 9.5, hx = RC.x - RC.camX;
+  const paths = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];   // far, middle, near, in the headlights
+  for (let i = 0; i < n; i++) {
+    const o = i * 3;
+    let X = rcDrops[o] - shift;
+    const Y = rcDrops[o + 1] - fall * dt, Z = rcDrops[o + 2] - v * dt;
+    if (Z < 1.2) { rcDrop(i, 1); continue; }
+    if (Y < 0) { rcDrop(i, 2); continue; }
+    if (X < -15) X += 30; else if (X > 15) X -= 30;
+    rcDrops[o] = X; rcDrops[o + 1] = Y; rcDrops[o + 2] = Z;
+    const s0 = F / Z, s1 = F / (Z + v * tau);
+    const x0 = vx + X * s0, ya = y0 + (camH - Y) * s0;
+    let x1 = vx + X * s1, yb = y0 + (camH - Y - fall * tau) * s1;
+    // the nearest ones at speed would cross half the screen; a fifth of its height says the same for less painting
+    const len = Math.hypot(x1 - x0, yb - ya), most = h * 0.2;
+    if (len > most) { x1 = x0 + (x1 - x0) * most / len; yb = ya + (yb - ya) * most / len; }
+    if ((ya < 0 && yb < 0) || (x0 < -20 && x1 < -20) || (x0 > w + 20 && x1 > w + 20)) continue;
+    let band = Z < 7 ? 2 : Z < 20 ? 1 : 0;
+    if (night && Z > RC_CAMB + 1 && Z < RC_CAMB + 45 && Y < 2.4 && Math.abs(X - hx) < 1.1 + 0.2 * (Z - RC_CAMB)) band = 3;
+    paths[band].moveTo(x0, ya); paths[band].lineTo(x1, yb);
+  }
+  const k = rcClamp(h / 450, 0.6, 1.6);
+  const col = [rcLerp(226, 150, dark), rcLerp(232, 160, dark), rcLerp(240, 176, dark)].map(Math.round).join(',');
+  const alpha = [0.30, 0.40, 0.52].map(x => x * (1 - 0.5 * dark));
+  for (let b = 0; b < 4; b++) {
+    c.strokeStyle = b === 3 ? 'rgba(255,240,214,.55)' : 'rgba(' + col + ',' + alpha[b].toFixed(3) + ')';
+    c.lineWidth = [0.8, 1.1, 1.6, 1.3][b] * k;
+    c.stroke(paths[b]);
+  }
+}
 
 let rcW = 640, rcH = 360, rcDpr = 1;
 function rcSize() {
@@ -2690,16 +3100,25 @@ function rcStrip(kind, night, w, hb) {
   return cv;
 }
 
-function rcBackdrop(c, w, horizon, night, hb) {
+/* The day strip, with the night one laid over it as the light goes. The hills
+   and the buildings go dark well before the sky does, as they do: by sunset
+   they are silhouettes against it, and the windows come on one by one as the
+   night strip fades up. */
+function rcBackdrop(c, w, horizon, P, hb) {
   const zone = Math.floor(RC.z / RC_ZONE);
   const into = (RC.z - zone * RC_ZONE) / RC_ZONE;
+  const nightA = rcSmooth(rcClamp(((P.dark || 0) - 0.08) / 0.6, 0, 1));
+  const mist = 1 - 0.55 * (P.cloud || 0);   // the hills go grey and faint behind the rain
   const draw = (kind, alpha, par) => {
     if (alpha <= 0.01) return;
-    const strip = rcStrip(kind, night, w, hb);
     const off = ((RC.z * par) % (w * 2) + w * 2) % (w * 2);
-    c.globalAlpha = alpha;
-    c.drawImage(strip, -off, horizon - hb);
-    c.drawImage(strip, w * 2 - off, horizon - hb);
+    for (const [night, a] of [[false, nightA < 0.999 ? 1 : 0], [true, nightA]]) {
+      if (a <= 0.001) continue;
+      const strip = rcStrip(kind, night, w, hb);
+      c.globalAlpha = alpha * a * mist;
+      c.drawImage(strip, -off, horizon - hb);
+      c.drawImage(strip, w * 2 - off, horizon - hb);
+    }
     c.globalAlpha = 1;
   };
   const par = k => k === 'city' ? 0.06 : k === 'mountains' ? 0.025 : 0.05;
@@ -2710,39 +3129,83 @@ function rcBackdrop(c, w, horizon, night, hb) {
   if (mix > 0 && next !== here) draw(next, mix, par(next));
 }
 
-/* Sky, sun or moon, the backdrop, and the ground. After dark it is the end of
+/* Sky, sun and moon, the backdrop, and the ground. After dark it is the end of
    a sunset rather than the middle of the night: a warm band along the horizon
    under a violet sky, which is both better looking and more useful, because
-   the traffic ahead is silhouetted against it. */
+   the traffic ahead is silhouetted against it.
+
+   The sun and the moon cross the sky with the clock, rising on the left and
+   setting on the right, and go down behind the hills rather than fading out.
+   On a phone the readout covers the top right corner, where the sun sits at
+   noon, so there they cross the other way. */
 function rcSky(c, w, h, horizon, P) {
-  const night = rcIsNight(P);
+  const dark = P.dark || 0, cloud = P.cloud || 0, hr = rcHour();
   const g = c.createLinearGradient(0, 0, 0, horizon);
   g.addColorStop(0, P.sky[0]); g.addColorStop(0.55, P.sky[1]); g.addColorStop(1, P.glow);
   c.fillStyle = g; c.fillRect(0, 0, w, horizon + 1);
 
-  if (night) {
+  const stars = rcSmooth(rcClamp((dark - 0.6) / 0.35, 0, 1)) * (1 - cloud);
+  if (stars > 0.01) {
+    c.fillStyle = '#e6ecf6';
     for (let i = 0; i < 30; i++) {
       const x = rcHash(i * 7 + 1) * w, y = rcHash(i * 13 + 5) * horizon * 0.62;
-      c.globalAlpha = 0.35 + rcHash(i * 3) * 0.5;
-      c.fillStyle = '#e6ecf6';
+      c.globalAlpha = (0.35 + rcHash(i * 3) * 0.5) * stars;
       c.fillRect(x, y, 1.4, 1.4);
     }
     c.globalAlpha = 1;
   }
 
-  const cx = w * 0.74, cy = horizon * (night ? 0.3 : 0.34), r = h * (night ? 0.042 : 0.058);
-  const halo = c.createRadialGradient(cx, cy, 0, cx, cy, r * 6);
-  halo.addColorStop(0, night ? 'rgba(214,226,246,.26)' : 'rgba(255,238,190,.55)');
-  halo.addColorStop(1, 'rgba(0,0,0,0)');
-  c.fillStyle = halo; c.beginPath(); c.arc(cx, cy, r * 6, 0, 7); c.fill();
-  c.fillStyle = night ? '#dbe4f0' : '#fff3cf';
-  c.beginPath(); c.arc(cx, cy, r, 0, 7); c.fill();
-  if (night) {
-    c.fillStyle = P.sky[0];
-    c.beginPath(); c.arc(cx + r * 0.44, cy - r * 0.32, r * 0.92, 0, 7); c.fill();
+  const across = k => w < 420 ? w * (1 - k) : w * k;
+  const disc = (cx, cy, r, haloIn, col, bite) => {
+    const halo = c.createRadialGradient(cx, cy, 0, cx, cy, r * 6);
+    halo.addColorStop(0, haloIn); halo.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = halo; c.beginPath(); c.arc(cx, cy, r * 6, 0, 7); c.fill();
+    c.fillStyle = col;
+    c.beginPath(); c.arc(cx, cy, r, 0, 7);
+    if (bite) {                         // what is left of the disc once the bite is out of it
+      c.save(); c.clip();
+      c.beginPath(); c.rect(cx - r, cy - r, 2 * r, 2 * r);
+      c.arc(cx + r * 0.44, cy - r * 0.32, r * 0.92, 0, 7);
+      c.fill('evenodd'); c.restore();
+    } else c.fill();
+  };
+  // the sun: noon is where it always was, and it reddens and swells going down
+  const up = -Math.cos(hr * Math.PI / 12);
+  if (up > -0.1 && cloud < 0.97) {
+    c.globalAlpha = 1 - cloud;
+    const low = rcSmooth(rcClamp(1 - up / 0.4, 0, 1));
+    const r = h * 0.058 * (1 + 0.25 * low);
+    disc(across(0.74 + 0.02 * (hr - 12)), horizon * (1 - 0.66 * up), r,
+      low ? rcPalOut([255, rcLerp(238, 160, low), rcLerp(190, 90, low), rcLerp(0.55, 0.7, low)]) : 'rgba(255,238,190,.55)',
+      low ? rcPalOut([255, rcLerp(243, 176, low), rcLerp(207, 110, low), 1]) : '#fff3cf');
+    c.globalAlpha = 1;
+  }
+  /* The moon, which comes up as the sun goes down. The bite is cut out of it
+     rather than painted over it in the colour of the top of the sky, which is
+     not the colour of the sky where the moon is and left a dark disc showing. */
+  const mup = Math.cos(hr * Math.PI / 12);
+  const moon = rcSmooth(rcClamp((dark - 0.3) / 0.6, 0, 1)) * (1 - 0.92 * cloud);
+  if (mup > -0.1 && moon > 0.01) {
+    const cx = across(0.74 + 0.02 * (hr > 12 ? hr - 24 : hr)), cy = horizon * (1 - 0.7 * mup), r = h * 0.042;
+    c.globalAlpha = moon;
+    disc(cx, cy, r, 'rgba(214,226,246,.26)', '#dbe4f0', true);
+    c.globalAlpha = 1;
+  }
+  /* Rain cloud: a flat grey sky with nothing in it looks like fog, so the
+     overcast has some shape, darker masses low and wide, drifting past as
+     slowly as the hills. */
+  if (cloud > 0.02) {
+    const puff = rcWxSprite('shade');
+    c.globalAlpha = 0.30 * cloud * (1 - 0.5 * dark);
+    for (let i = 0; i < 9; i++) {
+      const cw = w * (0.35 + rcHash(i * 5 + 2) * 0.4), ch = horizon * (0.22 + rcHash(i * 5 + 3) * 0.2);
+      const x = ((rcHash(i * 5 + 1) * (w + cw) - RC.z * 0.01) % (w + cw) + w + cw) % (w + cw) - cw;
+      c.drawImage(puff, x, horizon * (0.05 + rcHash(i * 5 + 4) * 0.55) - ch / 2, cw, ch);
+    }
+    c.globalAlpha = 1;
   }
 
-  rcBackdrop(c, w, horizon, night, Math.round(h * 0.30));
+  rcBackdrop(c, w, horizon, P, Math.round(h * 0.30));
   c.fillStyle = P.sand[0]; c.fillRect(0, horizon, w, h - horizon);
 }
 
