@@ -177,5 +177,4 @@ def _clearlane(out):
 
 _more(out)
 _clip(out)
-_clearlane(out)
 json.dump(out, sys.stdout, separators=(",", ":"))
